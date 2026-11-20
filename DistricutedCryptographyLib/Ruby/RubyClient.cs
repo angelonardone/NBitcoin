@@ -375,27 +375,53 @@ namespace DistricutedCryptographyLib
 		{
 			lock (_sync)
 			{
-				var id = NewId();
 				var parameters = feeOptions != null && feeOptions.Count > 0
 					? P(("network", ToRubyNetwork(network)), ("psbt", psbt), ("fee_options", feeOptions.Cast<object>().ToList()))
 					: P(("network", ToRubyNetwork(network)), ("psbt", psbt));
-				var reply = SendAndReceive(id, "sign_psbt", parameters, true);
+				return CallBytes("sign_psbt", parameters);
+			}
+		}
+
+		// A call whose result is bytes, maybe sent in chunks (sign_psbt, seed_split): the next chunk is asked with
+		// get_extended_data. The first reply waits for the user (Ruby asks on its screen first).
+		private byte[] CallBytes(string method, IDictionary<string, object?> parameters)
+		{
+			lock (_sync)
+			{
+				var id = NewId();
+				var reply = SendAndReceive(id, method, parameters, true);
 				using var output = new MemoryStream();
 				while (true)
 				{
 					if (ResultOrThrow(reply) is not byte[] chunk)
-						throw new RubyException(RubyException.ProtocolError, "Invalid sign_psbt reply");
+						throw new RubyException(RubyException.ProtocolError, $"Invalid {method} reply");
 					output.Write(chunk);
 
-					// Big results come in chunks: ask for the next one with get_extended_data
 					if (!reply.TryGetValue("seqnum", out var sn) || sn is not long seqnum
 						|| !reply.TryGetValue("seqlen", out var sl) || sl is not long seqlen || seqnum >= seqlen)
 						break;
 					reply = SendAndReceive(NewId(), "get_extended_data",
-						P(("origid", id), ("orig", "sign_psbt"), ("seqnum", seqnum + 1), ("seqlen", seqlen)), false);
+						P(("origid", id), ("orig", method), ("seqnum", seqnum + 1), ("seqlen", seqlen)), false);
 				}
 				return output.ToArray();
 			}
+		}
+
+		/// <summary>
+		/// Wallet Backup / Time Encrypted Vault of a Ruby wallet (Ruby firmware seed_split, 2026-11-20): Ruby shows the
+		/// split and every contact (name, shares, key) and, if the user accepts, splits its seed with codex32 (BIP-93)
+		/// and returns each contact's shares already encrypted to that contact in the EncryptJsonTo format. With
+		/// <paramref name="vault"/> Ruby splits a random pad instead and also returns masked = seed XOR pad.
+		/// </summary>
+		public RubySeedSplit SeedSplit(bool vault, int threshold, IList<RubySeedSplitContact> contacts)
+		{
+			if (contacts == null || contacts.Count == 0)
+				throw new ArgumentException("No contacts", nameof(contacts));
+			var list = contacts.Select(c => (object?)P(("name", c.Name), ("pubkey", c.PubKey.ToBytes()), ("shares", (long)c.Shares)))
+				.ToList();
+			var bytes = CallBytes("seed_split", P(("mode", vault ? "vault" : "backup"), ("threshold", (long)threshold),
+				("contacts", list)));
+			return RubySeedSplit.FromCbor(bytes, contacts.Count, vault);
 		}
 
 		/// <summary>

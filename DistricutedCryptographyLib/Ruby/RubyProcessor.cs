@@ -379,6 +379,70 @@ namespace DistricutedCryptographyLib
 			}
 		}
 
+		// ---------------------------------------------------------------- Wallet Backup / TEV
+
+		private sealed class SeedSplitContactDto
+		{
+			public string Name { get; set; } = "";
+			public string PubKey { get; set; } = "";
+			public int Shares { get; set; }
+		}
+
+		/// <summary>
+		/// Wallet Backup (mode "backup") or Time Encrypted Vault (mode "vault") of a Ruby wallet: Ruby splits its seed
+		/// with codex32 (BIP-93) after the user accepts the split and every contact on its screen.
+		/// <paramref name="contactsJson"/> = [{"name", "pubKey" (hex, the contact's contactUserPubKey), "shares"}].
+		/// Returns {"success", "error", "cancelled", "contacts": [{"encryptedKey", "encryptedText"}] (same order, the
+		/// output of EncryptJsonTo for that contact), "masked" (vault: seed XOR pad, hex, as Codex32Processor.MaskSeed)}.
+		/// </summary>
+		public string SeedSplit(string device, string mode, int threshold, string contactsJson)
+		{
+			mode = (mode ?? "").Trim().ToLowerInvariant();
+			if (mode != "backup" && mode != "vault")
+				return Err("The mode is backup or vault");
+			List<RubySeedSplitContact> contacts;
+			try
+			{
+				var dtos = JsonSerializer.Deserialize<List<SeedSplitContactDto>>(contactsJson ?? "",
+					new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<SeedSplitContactDto>();
+				contacts = dtos.Select(d => new RubySeedSplitContact(d.Name.Trim(), new PubKey(d.PubKey.Trim()), d.Shares)).ToList();
+			}
+			catch (Exception e) when (e is JsonException or FormatException or ArgumentException)
+			{
+				return Err("Invalid contacts: " + e.Message);
+			}
+			if (contacts.Count == 0)
+				return Err("No contacts");
+			if (threshold < Codex32.MinThreshold || threshold > Codex32.MaxThreshold)
+				return Err($"The minimum number of shares goes from {Codex32.MinThreshold} to {Codex32.MaxThreshold} (codex32)");
+			var total = contacts.Sum(c => c.Shares);
+			if (contacts.Any(c => c.Shares < 1) || total < threshold || total > Codex32.MaxShares)
+				return Err($"The total number of shares goes from the minimum ({threshold}) to {Codex32.MaxShares} (codex32)");
+			try
+			{
+				return WithClient(device, c =>
+				{
+					var split = c.SeedSplit(mode == "vault", threshold, contacts);
+					return Ok(new
+					{
+						success = true,
+						error = "",
+						cancelled = false,
+						contacts = split.Contacts.Select(x => new { encryptedKey = x.EncryptedKey, encryptedText = x.EncryptedText }).ToList(),
+						masked = split.Masked == null ? "" : NBitcoin.DataEncoders.Encoders.Hex.EncodeData(split.Masked)
+					});
+				});
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Ok(new { success = false, error = "Declined on Ruby", cancelled = true });
+			}
+			catch (Exception e)
+			{
+				return Err(e.Message);
+			}
+		}
+
 		// ---------------------------------------------------------------- signing
 
 		private sealed class InputDto

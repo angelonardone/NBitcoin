@@ -160,6 +160,8 @@ internal static class OracleTests
 			ruby.GetMasterFingerprint(Network.TestNet) == master.GetPublicKey().GetHDFingerPrint(), "");
 		check("utility keys after PIN unlock",
 			ruby.GetUtilityKeys(Network.TestNet).SameAs(RubyUtilityKeys.FromMnemonic(mnemonic, Network.TestNet)), "");
+		// Wallet Backup / TEV split of the seed Ruby keeps (after a PIN unlock, not from the words just entered)
+		SeedSplitTests.Run(ruby, mnemonic, check);
 
 		// The wallet is closed and opened again: the oracle comes back from its saved state
 		oracle = RubyPinOracle.FromState(oracle.ExportState());

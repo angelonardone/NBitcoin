@@ -50,6 +50,34 @@ internal static class KbFlowTests
 			&& unlock.GetProperty("state").GetString() == "READY", unlock.GetProperty("oracleResult").GetString() ?? "");
 		oracleState = unlock.GetProperty("encryptedOracle").GetString()!;
 
+		// Wallet Backup / TEV with Ruby, as the KB calls it: contacts JSON in, EncryptJsonTo-format parts out
+		var k1 = new Key();
+		var k2 = new Key();
+		var contactsJson = JsonSerializer.Serialize(new[]
+		{
+			new { name = "User1", pubKey = k1.PubKey.ToHex(), shares = 1 },
+			new { name = "User2", pubKey = k2.PubKey.ToHex(), shares = 2 },
+		});
+		var backup = J(p.SeedSplit(device, "backup", 2, contactsJson));
+		var parts = backup.GetProperty("contacts").EnumerateArray().ToList();
+		List<string> OpenPart(Key key, JsonElement part) => JsonSerializer.Deserialize<List<string>>(new EncryptionService()
+			.Decrypt(part.GetProperty("encryptedText").GetString()!, key.Decrypt(part.GetProperty("encryptedKey").GetString()!))
+			.DecryptedText)!;
+		var seedHex = NBitcoin.DataEncoders.Encoders.Hex.EncodeData(new Mnemonic(mnemonic).DeriveSeed());
+		var combined = J(new Codex32Processor().CombineSeed(JsonSerializer.Serialize(OpenPart(k2, parts[1]))));
+		check("RubyProcessor.SeedSplit backup: User2's 2 shares = the seed (CombineSeed)",
+			backup.GetProperty("success").GetBoolean() && parts.Count == 2 && OpenPart(k1, parts[0]).Count == 1
+			&& combined.GetProperty("seed").GetString() == seedHex && backup.GetProperty("masked").GetString() == "", "");
+		var vaultJ = J(p.SeedSplit(device, "vault", 2, contactsJson));
+		var vparts = vaultJ.GetProperty("contacts").EnumerateArray().ToList();
+		var padJ = J(new Codex32Processor().CombineSeed(JsonSerializer.Serialize(OpenPart(k1, vparts[0]).Concat(OpenPart(k2, vparts[1])))));
+		var unmaskJ = J(new Codex32Processor().UnmaskSeed(padJ.GetProperty("seed").GetString()!, vaultJ.GetProperty("masked").GetString()!));
+		check("RubyProcessor.SeedSplit vault: UnmaskSeed(pad, masked) = the seed",
+			vaultJ.GetProperty("success").GetBoolean() && unmaskJ.GetProperty("seed").GetString() == seedHex, "");
+		var badSplit = J(p.SeedSplit(device, "backup", 10, contactsJson));
+		check("RubyProcessor.SeedSplit threshold 10 refused", !badSplit.GetProperty("success").GetBoolean(),
+			badSplit.GetProperty("error").GetString() ?? "");
+
 		// Public info = what NBitcoin.CreateExtKey gives for the software wallet
 		var master = new Mnemonic(mnemonic).DeriveExtKey();
 		var info = J(p.GetPublicInfo(device, NetworkType));
