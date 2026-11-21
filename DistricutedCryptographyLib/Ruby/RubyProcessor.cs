@@ -602,5 +602,132 @@ namespace DistricutedCryptographyLib
 				return Err(e.Message);
 			}
 		}
+
+		// ---------------------------------------------------------------- Time Encrypted Vault bounty
+
+		private sealed class BountyInputDto
+		{
+			public string ScriptPubKey { get; set; } = ""; // hex: the script of the coin spent
+			public long AmountSats { get; set; }           // its amount
+			public int Sequence { get; set; }              // the bounty address: Ruby's key is m/86'/coin'/0'/4/Sequence
+			public string LeafScript { get; set; } = "";   // member: his bounty leaf (hex)
+			public string ControlBlock { get; set; } = ""; // member: the control block of that leaf (hex)
+			public string MerkleRoot { get; set; } = "";   // owner: the merkle root of the members' leaves (hex, uint256 bytes)
+		}
+
+		// PSBT input fields (BIP371) NBitcoin keeps among the unknown ones
+		private const byte PsbtInTapScriptSig = 0x14;
+		private const byte PsbtInTapLeafScript = 0x15;
+
+		/// <summary>
+		/// The bounty of a Time Encrypted Vault paid by a Ruby wallet (2026-11-21). txHex: the payment without
+		/// signatures, with its lock time and input sequences already set. inputsJson: one entry per input, in order,
+		/// [{"ScriptPubKey", "AmountSats", "Sequence", "LeafScript", "ControlBlock", "MerkleRoot"}].
+		/// A bounty MEMBER (LeafScript given) signs by the script path of his leaf
+		/// (&lt;date&gt; CLTV DROP HASH256 &lt;hash&gt; EQUALVERIFY &lt;key&gt; CHECKSIG, Ruby firmware tev-bounty); the OWNER
+		/// (MerkleRoot given) by the key path tweaked with the merkle root of the members' leaves. Ruby's key is
+		/// m/86'/coin'/0'/4/Sequence, checked against the leaf (member) or the coin spent (owner) before Ruby is asked.
+		/// Ruby shows the payment and signs with SIGHASH_DEFAULT; every signature is checked against its sighash.
+		/// Returns {"success", "error", "signatures": [hex, one per input]}: the caller builds the witness (a member
+		/// adds the secret, the leaf and the control block).
+		/// </summary>
+		public string SignTimeBounty(string device, string networkType, string txHex, string inputsJson)
+		{
+			try
+			{
+				var network = RubyClient.ToNetwork(networkType);
+				var tx = Transaction.Parse((txHex ?? "").Trim(), network);
+				var inputs = JsonSerializer.Deserialize<List<BountyInputDto>>(inputsJson ?? "", DelegatedMultiSigSpend.JsonIn)
+					?? throw new FormatException("No inputs");
+				if (inputs.Count == 0 || inputs.Count != tx.Inputs.Count)
+					throw new FormatException("One entry per input of the payment is needed");
+				var spent = inputs.Select(i => new TxOut(Money.Satoshis(i.AmountSats), Script.FromHex(i.ScriptPubKey.Trim()))).ToArray();
+				const TaprootSigHash sigHash = TaprootSigHash.Default;
+
+				return WithClient(device, c =>
+				{
+					var fingerprint = c.GetMasterFingerprint(network);
+					var accountPath = RubyUtilityKeys.AccountPath(network);
+					var account = c.GetAccountXpub(network);
+					var psbt = PSBT.FromTransaction(tx, network);
+					var xonlys = new List<TaprootInternalPubKey>();
+					var leafHashes = new List<uint256?>();
+					var merkleRoots = new List<uint256?>();
+					for (int i = 0; i < inputs.Count; i++)
+					{
+						var path = new KeyPath(4u, (uint)inputs[i].Sequence);
+						var xonly = account.Derive(path).PubKey.TaprootInternalKey;
+						var origin = new RootedKeyPath(fingerprint, accountPath.Derive(path));
+						var input = psbt.Inputs[i];
+						input.WitnessUtxo = spent[i];
+						if (!string.IsNullOrWhiteSpace(inputs[i].LeafScript))
+						{
+							var leaf = Script.FromHex(inputs[i].LeafScript.Trim());
+							var ops = leaf.ToOps().ToList();
+							if (ops.Count != 8 || ops[1].Code != OpcodeType.OP_CHECKLOCKTIMEVERIFY || ops[7].Code != OpcodeType.OP_CHECKSIG
+								|| ops[6].PushData == null || !ops[6].PushData.SequenceEqual(xonly.ToBytes()))
+								throw new InvalidOperationException($"Input {i}: the bounty script is not of the key of this Ruby");
+							var tapLeaf = leaf.ToTapScript(TapLeafVersion.C0);
+							var control = Encoders.Hex.DecodeData(inputs[i].ControlBlock.Trim());
+							input.Unknown[new[] { PsbtInTapLeafScript }.Concat(control).ToArray()] =
+								leaf.ToBytes().Concat(new[] { (byte)TapLeafVersion.C0 }).ToArray();
+							input.HDTaprootKeyPaths[new TaprootPubKey(xonly.ToBytes())] = new TaprootKeyPath(origin, new[] { tapLeaf.LeafHash });
+							xonlys.Add(xonly);
+							leafHashes.Add(tapLeaf.LeafHash);
+							merkleRoots.Add(null);
+						}
+						else
+						{
+							var merkleRoot = new uint256(Encoders.Hex.DecodeData(inputs[i].MerkleRoot.Trim()));
+							if (TaprootFullPubKey.Create(xonly, merkleRoot).ScriptPubKey != spent[i].ScriptPubKey)
+								throw new InvalidOperationException($"Input {i}: the coin is not of the key of this Ruby (owner of the vault)");
+							input.TaprootInternalKey = xonly;
+							input.TaprootMerkleRoot = merkleRoot;
+							input.HDTaprootKeyPaths[new TaprootPubKey(xonly.ToBytes())] = new TaprootKeyPath(origin);
+							xonlys.Add(xonly);
+							leafHashes.Add(null);
+							merkleRoots.Add(merkleRoot);
+						}
+					}
+
+					var signed = c.SignPsbt(psbt);
+					var signatures = new List<string>();
+					for (int i = 0; i < inputs.Count; i++)
+					{
+						TaprootSignature? signature;
+						bool valid;
+						if (leafHashes[i] is uint256 leafHash)
+						{
+							var key = new[] { PsbtInTapScriptSig }.Concat(xonlys[i].ToBytes()).Concat(leafHash.ToBytes()).ToArray();
+							if (!signed.Inputs[i].Unknown.TryGetValue(key, out var bytes) || !TaprootSignature.TryParse(bytes, out signature))
+								throw new InvalidOperationException("Ruby did not sign every input");
+							var hash = tx.GetSignatureHashTaproot(spent, new TaprootExecutionData(i, leafHash) { SigHash = sigHash });
+							valid = new TaprootPubKey(xonlys[i].ToBytes()).VerifySignature(hash, signature.SchnorrSignature);
+						}
+						else
+						{
+							signature = signed.Inputs[i].TaprootKeySignature
+								?? throw new InvalidOperationException("Ruby did not sign every input");
+							var hash = tx.GetSignatureHashTaproot(spent, new TaprootExecutionData(i) { SigHash = sigHash });
+							valid = TaprootFullPubKey.Create(xonlys[i], merkleRoots[i]).VerifySignature(hash, signature.SchnorrSignature);
+						}
+						if (signature.SigHash != sigHash)
+							throw new InvalidOperationException("Ruby signed with an unexpected sighash");
+						if (!valid)
+							throw new InvalidOperationException("Ruby returned an invalid signature");
+						signatures.Add(Encoders.Hex.EncodeData(signature.ToBytes()));
+					}
+					return Ok(new { success = true, error = "", signatures });
+				});
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Err("The payment was declined on Ruby");
+			}
+			catch (Exception e)
+			{
+				return Err(e.Message);
+			}
+		}
 	}
 }
