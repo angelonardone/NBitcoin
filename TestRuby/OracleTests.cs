@@ -221,6 +221,9 @@ internal static class OracleTests
 		check("three wrong PINs: oracle record erased", oracle.RecordCount == 0 && oracle.LastResult == "erased", oracle.LastResult);
 		check("three wrong PINs: Ruby wallet erased", State() == "UNINIT", State());
 
+		// A wallet recovered by a Wallet Backup / TEV group, loaded into this Ruby with no wallet
+		RestoreSeedTests.Run(ruby, check);
+
 		ruby.PinOracle = null;
 		ruby.DebugCleanReset();
 	}

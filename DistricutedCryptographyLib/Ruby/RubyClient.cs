@@ -425,6 +425,37 @@ namespace DistricutedCryptographyLib
 		}
 
 		/// <summary>
+		/// Loads a wallet recovered by a Wallet Backup / TEV group into a Ruby with no wallet (Ruby firmware
+		/// restore_seed, 2026-11-20). Ruby replies a one-time public key, the 64-byte seed goes encrypted to it
+		/// (NBitcoin PubKey.Encrypt, "BIE1"), Ruby shows the fingerprint and the user accepts it. Ruby keeps the wallet
+		/// in memory only: the next AuthUser asks the new PIN (through PinOracle) and only then Ruby stores the seed.
+		/// Throws RubyException HwLocked when Ruby already has a wallet (a PIN), UserCancelled when declined.
+		/// </summary>
+		public bool RestoreSeed(byte[] seed)
+		{
+			if (seed == null || seed.Length != 64)
+				throw new ArgumentException("The seed has 64 bytes", nameof(seed));
+			lock (_sync)
+			{
+				if (ResultOrThrow(SendAndReceive(NewId(), "restore_seed", null, false)) is not byte[] rubyKey
+					|| rubyKey.Length != 33 || !PubKey.TryCreatePubKey(rubyKey, out var rubyPubKey))
+				{
+					// Ruby waits for the seed: release it
+					try
+					{
+						ResultOrThrow(SendAndReceive(NewId(), "cancel", null, false));
+					}
+					catch (RubyException)
+					{
+					}
+					throw new RubyException(RubyException.ProtocolError, "Invalid restore_seed reply");
+				}
+				return ResultOrThrow(SendAndReceive(NewId(), "restore_seed_data", P(("seed", rubyPubKey.Encrypt(seed))), true))
+					is true;
+			}
+		}
+
+		/// <summary>
 		/// MuSig2 round 1 (Ruby firmware 2026-11-17, RUBY-GROUPS.md 2.4): Ruby checks the MuSig2 inputs of the payment
 		/// (BIP373 participants, its key, the leaf or the internal key) and makes its nonces without asking anything.
 		/// The secret nonces stay on Ruby for the sign_psbt of the same payment (round 2, where the user accepts it).

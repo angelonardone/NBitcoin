@@ -443,6 +443,72 @@ namespace DistricutedCryptographyLib
 			}
 		}
 
+		/// <summary>
+		/// The fingerprint of the wallet of a BIP32 seed (hex), as Ruby shows it in RestoreSeed and GetPublicInfo
+		/// returns it: {"success", "error", "fingerprint"}.
+		/// </summary>
+		public string SeedFingerprint(string seedHex)
+		{
+			try
+			{
+				var seed = NBitcoin.DataEncoders.Encoders.Hex.DecodeData((seedHex ?? "").Trim());
+				return Ok(new { success = true, error = "", fingerprint = ExtKey.CreateFromSeed(seed).GetPublicKey().GetHDFingerPrint().ToString() });
+			}
+			catch (Exception e) when (e is FormatException or ArgumentException)
+			{
+				return Err("Invalid seed");
+			}
+		}
+
+		/// <summary>
+		/// Restore of a Wallet Backup / TEV group onto a Ruby with no wallet (new or reset): the seed (hex, 64 bytes) goes
+		/// encrypted to Ruby, Ruby shows the fingerprint and the user accepts. Ruby keeps it in memory only: call Pair
+		/// before and Unlock after (Unlock asks the new PIN and Ruby stores the seed).
+		/// Returns {"success", "error", "cancelled", "hasWallet" (true = Ruby already has a wallet), "fingerprint"}.
+		/// </summary>
+		public string RestoreSeed(string device, string seedHex)
+		{
+			byte[] seed;
+			try
+			{
+				seed = NBitcoin.DataEncoders.Encoders.Hex.DecodeData((seedHex ?? "").Trim());
+			}
+			catch (FormatException)
+			{
+				return Err("Invalid seed");
+			}
+			if (seed.Length != 64)
+				return Err("Invalid seed: it has 64 bytes");
+			var fingerprint = ExtKey.CreateFromSeed(seed).GetPublicKey().GetHDFingerPrint().ToString();
+			try
+			{
+				return WithClient(device, c => Ok(new
+				{
+					success = c.RestoreSeed(seed),
+					error = "",
+					cancelled = false,
+					hasWallet = false,
+					fingerprint
+				}));
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Ok(new { success = false, error = "Declined on Ruby", cancelled = true, hasWallet = false, fingerprint });
+			}
+			catch (RubyException e) when (e.Code == RubyException.HwLocked)
+			{
+				return Ok(new { success = false, error = e.Message, cancelled = false, hasWallet = true, fingerprint });
+			}
+			catch (Exception e)
+			{
+				return Err(e.Message);
+			}
+			finally
+			{
+				Array.Clear(seed);
+			}
+		}
+
 		// ---------------------------------------------------------------- signing
 
 		private sealed class InputDto

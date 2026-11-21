@@ -153,6 +153,32 @@ internal static class KbFlowTests
 		// A broken oracle state is reported, not thrown
 		check("Unlock with a bad oracle state", !J(p.Unlock(device, NetworkType, oracleKey, "AAAA")).GetProperty("success").GetBoolean(), "");
 
+		// Restore of a Wallet Backup / TEV group onto a new Ruby, as Wallet.createRubyWalletFromGroupBackup does it:
+		// Pair, RestoreSeed (Ruby shows the fingerprint), Unlock (the new PIN; Ruby stores the seed), GetPublicInfo
+		var restoreSeed = new Mnemonic(Wordlist.English, WordCount.Twelve).DeriveSeed();
+		var restoreHex = NBitcoin.DataEncoders.Encoders.Hex.EncodeData(restoreSeed);
+		var expected = J(p.SeedFingerprint(restoreHex)).GetProperty("fingerprint").GetString();
+		check("SeedFingerprint", expected == ExtKey.CreateFromSeed(restoreSeed).GetPublicKey().GetHDFingerPrint().ToString(), expected ?? "");
+		var restoredRuby = J(p.RestoreSeed(device, restoreHex));
+		check("RestoreSeed on a Ruby with a wallet: hasWallet, nothing changed", !restoredRuby.GetProperty("success").GetBoolean()
+			&& restoredRuby.GetProperty("hasWallet").GetBoolean(), restoredRuby.GetProperty("error").GetString() ?? "");
+		c.DebugCleanReset();
+		c.DebugSetPin(234567);
+		var restoreOracle = J(p.CreateOracle());
+		var restoreKey = restoreOracle.GetProperty("oracleKey").GetString()!;
+		var restoreState = restoreOracle.GetProperty("encryptedOracle").GetString()!;
+		check("Pair the new Ruby", J(p.Pair(device, restoreKey, restoreState)).GetProperty("success").GetBoolean(), "");
+		restoredRuby = J(p.RestoreSeed(device, restoreHex));
+		check("RestoreSeed on the new Ruby", restoredRuby.GetProperty("success").GetBoolean()
+			&& restoredRuby.GetProperty("fingerprint").GetString() == expected, restoredRuby.ToString());
+		var restoredUnlock = J(p.Unlock(device, NetworkType, restoreKey, restoreState));
+		check("Unlock after RestoreSeed sets the PIN", restoredUnlock.GetProperty("unlocked").GetBoolean()
+			&& restoredUnlock.GetProperty("oracleResult").GetString() == "set_pin", restoredUnlock.GetProperty("oracleResult").GetString() ?? "");
+		var restoredInfo = J(p.GetPublicInfo(device, NetworkType));
+		check("GetPublicInfo: the restored wallet", restoredInfo.GetProperty("fingerprint").GetString() == expected,
+			restoredInfo.GetProperty("fingerprint").GetString() ?? "");
+		check("RestoreSeed with a bad seed", !J(p.RestoreSeed(device, "abcd")).GetProperty("success").GetBoolean(), "");
+
 		c.DebugCleanReset();
 		RubyProcessor.Disconnect(device);
 	}
