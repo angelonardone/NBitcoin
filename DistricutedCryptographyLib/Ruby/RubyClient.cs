@@ -313,6 +313,15 @@ namespace DistricutedCryptographyLib
 			Call("get_xpub", P(("network", ToRubyNetwork(network)), ("path", path.Indexes.Select(i => (object?)(ulong)i).ToList())))
 				as string ?? throw new RubyException(RubyException.ProtocolError, "Invalid get_xpub reply");
 
+		/// <summary>
+		/// A single-key address of the wallet at path (variant "pkh(k)", "sh(wpkh(k))", "wpkh(k)" or "tr(k)"): the device
+		/// shows it and the user confirms. Used for official Jade wallets (JadeProcessor.ShowAddress).
+		/// </summary>
+		public string GetSingleSigAddress(Network network, KeyPath path, string variant) =>
+			Call("get_receive_address", P(("network", ToRubyNetwork(network)),
+				("path", path.Indexes.Select(i => (object?)(ulong)i).ToList()), ("variant", variant)), waitsForUser: true) as string
+			?? throw new RubyException(RubyException.ProtocolError, "Invalid get_receive_address reply");
+
 		public HDFingerprint GetMasterFingerprint(Network network) =>
 			ExtPubKey.Parse(GetXpub(network, new KeyPath()), network).PubKey.GetHDFingerPrint();
 

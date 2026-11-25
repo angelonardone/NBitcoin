@@ -283,6 +283,97 @@ namespace DistricutedCryptographyLib
 		}
 
 		/// <summary>
+		/// Signs a plan on an official Jade (2026-11-25): wallets of type BIP44, BIP49, BIP84 or BIP86 (walletType) on the
+		/// Jade at `device` (serial port, or tcp:host:port for the emulator), already unlocked (JadeProcessor.Unlock).
+		/// A PSBT with the key path of every coin and of the change (the Jade recognises its change and does not ask for
+		/// it), the whole previous transaction of every non-Taproot coin, the redeem script of BIP49 coins; the Jade shows
+		/// the recipients, the OP_RETURN and the fee. Returns what SignWithKeys returns; declined on the Jade: "The payment
+		/// was declined on the Jade".
+		/// </summary>
+		public string SignWithJade(string device, string planJson, string walletType)
+		{
+			try
+			{
+				var plan = ReadPlan(planJson, out var net, out var tx, out var coins);
+				var script = TrezorProcessor.ToScript(walletType);
+				var spkType = TrezorProcessor.ToScriptPubKeyType(script);
+				return JadeProcessor.WithJade(device, c =>
+				{
+					var fingerprint = c.GetMasterFingerprint(net);
+					var accountPath = TrezorUtilityKeys.AccountPath(script, net);
+					var account = ExtPubKey.Parse(c.GetXpub(net, accountPath), net);
+
+					var redeems = new List<Script>();
+					var builder = net.CreateTransactionBuilder();
+					builder.AddCoins(coins);
+					var psbt = builder.CreatePSBTFrom(tx, false);
+
+					void Describe(PSBTCoin coin, PubKey pub, KeyPath path)
+					{
+						var rooted = new RootedKeyPath(fingerprint, accountPath.Derive(path));
+						if (script == TrezorScript.Taproot)
+						{
+							coin.TaprootInternalKey = pub.TaprootInternalKey;
+							coin.HDTaprootKeyPaths[new TaprootPubKey(pub.TaprootInternalKey.ToBytes())] = new TaprootKeyPath(rooted);
+						}
+						else
+						{
+							coin.AddKeyPath(pub, rooted);
+							if (script == TrezorScript.SegwitP2SH)
+								coin.RedeemScript = pub.WitHash.ScriptPubKey;
+						}
+					}
+
+					for (int i = 0; i < plan.Inputs.Count; i++)
+					{
+						var input = plan.Inputs[i];
+						if (input.Chain < 0 || input.Index < 0)
+							throw new InvalidOperationException("A coin to spend has no key path for the Jade");
+						var path = new KeyPath((uint)input.Chain, (uint)input.Index);
+						var pub = account.Derive(path).PubKey;
+						if (pub.GetScriptPubKey(spkType) != coins[i].ScriptPubKey)
+							throw new InvalidOperationException(
+								$"The coin {coins[i].Outpoint} is not of this Jade wallet at {input.Chain}/{input.Index}");
+						var psbtInput = psbt.Inputs.FindIndexedInput(coins[i].Outpoint)
+							?? throw new InvalidOperationException("The plan does not match its transaction");
+						Describe(psbtInput, pub, path);
+						if (script != TrezorScript.Taproot)
+							psbtInput.NonWitnessUtxo = Transaction.Parse(input.TxHex.Trim(), net);
+						// the Jade (libwally, as Bitcoin Core) takes an input with a witness utxo for SegWit: a P2PKH coin
+						// must carry only its whole previous transaction ("Failed to generate tx input hash" otherwise)
+						if (script == TrezorScript.Legacy)
+							psbtInput.WitnessUtxo = null;
+						if (script == TrezorScript.SegwitP2SH)
+							redeems.Add(pub.WitHash.ScriptPubKey);
+					}
+					if (plan.ChangeOutput >= 0 && plan.ChangeChain >= 0 && plan.ChangeIndex >= 0)
+					{
+						var path = new KeyPath((uint)plan.ChangeChain, (uint)plan.ChangeIndex);
+						var pub = account.Derive(path).PubKey;
+						if (pub.GetScriptPubKey(spkType) != tx.Outputs[plan.ChangeOutput].ScriptPubKey)
+							throw new InvalidOperationException("The change address is not of this Jade wallet");
+						Describe(psbt.Outputs[plan.ChangeOutput], pub, path);
+					}
+
+					var signedPsbt = c.SignPsbt(psbt);
+					if (!signedPsbt.TryFinalize(out var errors))
+						throw new InvalidOperationException("The Jade did not sign every input: " + string.Join("; ", errors));
+					var signed = signedPsbt.ExtractTransaction();
+					builder.AddKnownRedeems(redeems.ToArray());
+					return Finish(builder, plan, tx, signed, coins, net);
+				});
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Err("The payment was declined on the Jade");
+			}
+			catch (Exception e)
+			{
+				return Err(JadeProcessor.Friendly(e));
+			}
+		}
+
+		/// <summary>
 		/// Signs a plan on a Trezor (2026-11-25): wallets of type BIP44, BIP49, BIP84 or BIP86 (walletType) whose keys
 		/// live on the Trezor `device` (device id, see TrezorProcessor). The Trezor shows every output that is not the
 		/// change (the change goes with its key path: the Trezor derives it and does not show it), the OP_RETURN and the
