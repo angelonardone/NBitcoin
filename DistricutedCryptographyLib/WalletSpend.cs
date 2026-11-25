@@ -283,6 +283,90 @@ namespace DistricutedCryptographyLib
 		}
 
 		/// <summary>
+		/// Signs a plan on a Trezor (2026-11-25): wallets of type BIP44, BIP49, BIP84 or BIP86 (walletType) whose keys
+		/// live on the Trezor `device` (device id, see TrezorProcessor). The Trezor shows every output that is not the
+		/// change (the change goes with its key path: the Trezor derives it and does not show it), the OP_RETURN and the
+		/// fee, and the user confirms there. Every coin needs its Chain / Index; its script must be the Trezor's key there.
+		/// Returns what SignWithKeys returns; declined on the Trezor: "The payment was declined on the Trezor".
+		/// </summary>
+		public string SignWithTrezor(string device, string planJson, string walletType)
+		{
+			try
+			{
+				var plan = ReadPlan(planJson, out var net, out var tx, out var coins);
+				var script = TrezorProcessor.ToScript(walletType);
+				var spkType = TrezorProcessor.ToScriptPubKeyType(script);
+				return TrezorProcessor.WithClient(device, c =>
+				{
+					var accountPath = TrezorUtilityKeys.AccountPath(script, net);
+					var (account, _) = c.GetPublicKey(accountPath, net, script);
+
+					var inputs = new List<TrezorSignInput>();
+					var redeems = new List<Script>();
+					for (int i = 0; i < plan.Inputs.Count; i++)
+					{
+						var input = plan.Inputs[i];
+						if (input.Chain < 0 || input.Index < 0)
+							throw new InvalidOperationException("A coin to spend has no key path for the Trezor");
+						var path = new KeyPath((uint)input.Chain, (uint)input.Index);
+						var pub = account.Derive(path).PubKey;
+						if (pub.GetScriptPubKey(spkType) != coins[i].ScriptPubKey)
+							throw new InvalidOperationException(
+								$"The coin {coins[i].Outpoint} is not of this Trezor wallet at {input.Chain}/{input.Index}");
+						redeems.Add(pub.WitHash.ScriptPubKey);
+						inputs.Add(new TrezorSignInput
+						{
+							PrevTx = Transaction.Parse(input.TxHex.Trim(), net),
+							PrevIndex = (uint)input.Vout,
+							Path = accountPath.Derive(path),
+							Sequence = tx.Inputs[i].Sequence.Value
+						});
+					}
+
+					KeyPath? changePath = null;
+					if (plan.ChangeOutput >= 0 && plan.ChangeChain >= 0 && plan.ChangeIndex >= 0)
+					{
+						var path = new KeyPath((uint)plan.ChangeChain, (uint)plan.ChangeIndex);
+						if (account.Derive(path).PubKey.GetScriptPubKey(spkType) != tx.Outputs[plan.ChangeOutput].ScriptPubKey)
+							throw new InvalidOperationException("The change address is not of this Trezor wallet");
+						changePath = accountPath.Derive(path);
+					}
+					var outputs = tx.Outputs.Select((o, n) =>
+					{
+						if (n == plan.ChangeOutput && changePath != null)
+							return new TrezorSignOutput { ChangePath = changePath, Amount = o.Value };
+						if (o.ScriptPubKey.IsUnspendable)
+						{
+							var data = o.ScriptPubKey.ToOps().Skip(1).Select(op => op.PushData).FirstOrDefault(d => d != null) ?? Array.Empty<byte>();
+							return new TrezorSignOutput { OpReturnData = data, Amount = o.Value };
+						}
+						return new TrezorSignOutput
+						{
+							Address = o.ScriptPubKey.GetDestinationAddress(net)?.ToString()
+								?? throw new InvalidOperationException($"Output {n} has no address"),
+							Amount = o.Value
+						};
+					}).ToList();
+
+					var signed = c.SignTx(net, script, inputs, outputs, (uint)tx.Version, tx.LockTime.Value);
+					var builder = net.CreateTransactionBuilder();
+					builder.AddCoins(coins);
+					// BIP49 coins (P2SH-P2WPKH): their redeem scripts, for the checks of Finish
+					builder.AddKnownRedeems(redeems.ToArray());
+					return Finish(builder, plan, tx, signed, coins, net);
+				});
+			}
+			catch (TrezorException e) when (e.Cancelled)
+			{
+				return Err("The payment was declined on the Trezor");
+			}
+			catch (Exception e)
+			{
+				return Err(TrezorProcessor.Friendly(e));
+			}
+		}
+
+		/// <summary>
 		/// What a transaction is: {"success", "error", "txId", "virtualSize", "replaceable" (BIP125 signalled),
 		/// "lockTime", "outputs": [{"n", "address", "amountBtc", "kind", "text"}]}. With inputsJson (the coins it spends,
 		/// [{"TxHex", "Vout"}]) also "feeBtc" and "feeRateSatVb" ("feeKnown" true; 0 and false without them, GeneXus reads no nulls).

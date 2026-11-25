@@ -24,7 +24,7 @@ namespace DistricutedCryptographyLib
 
 		private static string Err(string message) => JsonSerializer.Serialize(new { success = false, error = message });
 
-		private static string Friendly(Exception e) => e switch
+		internal static string Friendly(Exception e) => e switch
 		{
 			TrezorException t when t.Cancelled => "Cancelled on the Trezor",
 			TrezorException t when t.Code == TrezorException.PinInvalid => "Wrong PIN on the Trezor",
@@ -56,7 +56,7 @@ namespace DistricutedCryptographyLib
 			_ => throw new ArgumentException("A Trezor wallet is BIP44, BIP49, BIP84 or BIP86, not " + walletType)
 		};
 
-		internal static ScriptPubKeyType ToScriptPubKeyType(TrezorScript script) => script switch
+		public static ScriptPubKeyType ToScriptPubKeyType(TrezorScript script) => script switch
 		{
 			TrezorScript.Legacy => ScriptPubKeyType.Legacy,
 			TrezorScript.SegwitP2SH => ScriptPubKeyType.SegwitP2SH,

@@ -99,11 +99,15 @@ namespace DistricutedCryptographyLib
 		public TxOut PrevOut => PrevTx.Outputs[(int)PrevIndex];
 	}
 
-	/// <summary>One output: to an address (Address set) or our change (ChangePath set, the Trezor derives it and does not show it).</summary>
+	/// <summary>
+	/// One output: to an address (Address set), our change (ChangePath set, the Trezor derives it and does not show it)
+	/// or an OP_RETURN (OpReturnData set, amount 0).
+	/// </summary>
 	public sealed class TrezorSignOutput
 	{
 		public string? Address { get; init; }
 		public KeyPath? ChangePath { get; init; }
+		public byte[]? OpReturnData { get; init; }
 		public Money Amount { get; init; } = Money.Zero;
 	}
 
@@ -488,7 +492,9 @@ namespace DistricutedCryptographyLib
 		private static ProtoWriter OutputMessage(TrezorSignOutput output, TrezorScript script)
 		{
 			var msg = new ProtoWriter();
-			if (output.ChangePath != null)
+			if (output.OpReturnData != null)
+				msg.UInt(3, 0).UInt(4, 3).Bytes(6, output.OpReturnData); // PAYTOOPRETURN
+			else if (output.ChangePath != null)
 				msg.UInts(2, output.ChangePath.Indexes).UInt(3, (ulong)output.Amount.Satoshi).UInt(4, (ulong)ChangeScriptType(script));
 			else
 				msg.String(1, output.Address ?? throw new ArgumentException("An output without address")).UInt(3, (ulong)output.Amount.Satoshi).UInt(4, 0);

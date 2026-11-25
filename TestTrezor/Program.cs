@@ -208,6 +208,96 @@ foreach (var type in types)
 	Check($"{type} a coin at another path is refused", !foreign.GetProperty("success").GetBoolean() && foreign.GetProperty("error").GetString()!.Contains("not of this Trezor wallet"), foreign.ToString());
 }
 
+// WalletSpend (2026-11-25): the plan the KB builds for every payment (RBF, several recipients, OP_RETURN), signed on
+// the Trezor; then the same payment with a higher fee (bump) and cancelled - each replacement accepted by the node
+var ws = new WalletSpend();
+foreach (var type in types)
+{
+	Console.WriteLine($"--- WalletSpend {type}");
+	var script = TrezorProcessor.ToScript(type);
+	var spk = TrezorProcessor.ToScriptPubKeyType(script);
+	var softAccount = master.Derive(TrezorUtilityKeys.AccountPath(script, net));
+	BitcoinAddress A(int chain, int index) => softAccount.Derive((uint)chain).Derive((uint)index).GetPublicKey().GetAddress(spk, net);
+	var fundId = rpc.SendToAddress(A(0, 12), Money.Coins(0.02m));
+	rpc.Generate(1);
+	var fundTx = rpc.GetRawTransaction(fundId);
+	var coin = new { TxHex = fundTx.ToHex(), Vout = fundTx.Outputs.FindIndex(o => o.ScriptPubKey == A(0, 12).ScriptPubKey), Chain = 0, Index = 12 };
+	var payTo2 = rpc.GetNewAddress().ToString();
+	JsonElement J(string json) => JsonDocument.Parse(json).RootElement;
+	var plan = J(ws.PlanPayment(JsonSerializer.Serialize(new
+	{
+		Network = "RegTest", Inputs = new[] { coin },
+		Recipients = new[] { new { Address = payTo, AmountBtc = 0.004m }, new { Address = payTo2, AmountBtc = 0.003m } },
+		OpReturnText = "DC Trezor", ChangeAddress = A(1, 12).ToString(), ChangeChain = 1, ChangeIndex = 12, FeeRateSatVb = 1m
+	})));
+	Check($"{type} PlanPayment", plan.GetProperty("success").GetBoolean(), plan.ToString().Length > 300 ? "" : plan.ToString());
+	var screensWs = new List<string>();
+	var paid = J(emu.WhileConfirming(() => ws.SignWithTrezor(device, plan.GetProperty("plan").GetString()!, type), true, shots, $"ws-{type}-pay-", screensWs));
+	Check($"{type} SignWithTrezor", paid.GetProperty("success").GetBoolean(), paid.TryGetProperty("error", out var ew) ? ew.GetString()! : "");
+	if (!paid.GetProperty("success").GetBoolean())
+		continue;
+	var origTx = Transaction.Parse(paid.GetProperty("hexTransaction").GetString()!, net);
+	var origId = rpc.SendRawTransaction(origTx);
+	Check($"{type} two payments + OP_RETURN + change, RBF signalled, accepted by the node", origTx.RBF && origTx.Outputs.Count == 4
+		&& origTx.Outputs.Any(o => o.ScriptPubKey.IsUnspendable) && rpc.GetRawMempool().Contains(origId), origId.ToString());
+	Check($"{type} the Trezor showed both payments and the OP_RETURN", screensWs.Any(x => x.Replace(" ", "").Contains(payTo[..12]))
+		&& screensWs.Any(x => x.Replace(" ", "").Contains(payTo2[..12])) && screensWs.Any(x => x.Contains("DC Trezor") || x.Contains("OP_RETURN", StringComparison.OrdinalIgnoreCase)),
+		string.Join(" / ", screensWs));
+	var changeN = plan.GetProperty("changeOutput").GetInt32();
+
+	var bumpPlan = J(ws.PlanReplacement(JsonSerializer.Serialize(new
+	{
+		Network = "RegTest", OriginalTxHex = origTx.ToHex(), Inputs = new[] { coin }, ChangeOutputs = new[] { changeN },
+		ChangeAddress = A(1, 12).ToString(), ChangeChain = 1, ChangeIndex = 12, FeeRateSatVb = 10m
+	})));
+	Check($"{type} PlanReplacement (bump to 10 sat/vB)", bumpPlan.GetProperty("success").GetBoolean(), bumpPlan.ToString().Length > 300 ? "" : bumpPlan.ToString());
+	var bumped = J(emu.WhileConfirming(() => ws.SignWithTrezor(device, bumpPlan.GetProperty("plan").GetString()!, type), true, shots, $"ws-{type}-bump-"));
+	Check($"{type} bump signed on the Trezor", bumped.GetProperty("success").GetBoolean(), bumped.TryGetProperty("error", out var eb) ? eb.GetString()! : "");
+	if (!bumped.GetProperty("success").GetBoolean())
+		continue;
+	var bumpTx = Transaction.Parse(bumped.GetProperty("hexTransaction").GetString()!, net);
+	var bumpId = rpc.SendRawTransaction(bumpTx);
+	var pool = rpc.GetRawMempool();
+	Check($"{type} the bump replaced the payment in the mempool ({bumped.GetProperty("feeRateSatVb").GetDecimal()} sat/vB)",
+		pool.Contains(bumpId) && !pool.Contains(origId) && bumped.GetProperty("feeRateSatVb").GetDecimal() >= 10m);
+
+	var cancelPlan = J(ws.PlanReplacement(JsonSerializer.Serialize(new
+	{
+		Network = "RegTest", OriginalTxHex = bumpTx.ToHex(), Inputs = new[] { coin }, ChangeOutputs = new[] { changeN },
+		Cancel = true, CancelAddress = A(1, 12).ToString(), CancelChain = 1, CancelIndex = 12, FeeRateSatVb = 25m
+	})));
+	Check($"{type} PlanReplacement (cancel at 25 sat/vB)", cancelPlan.GetProperty("success").GetBoolean(), cancelPlan.ToString().Length > 300 ? "" : cancelPlan.ToString());
+	var cancelled = J(emu.WhileConfirming(() => ws.SignWithTrezor(device, cancelPlan.GetProperty("plan").GetString()!, type), true, shots, $"ws-{type}-cancel-"));
+	Check($"{type} cancel signed on the Trezor", cancelled.GetProperty("success").GetBoolean(), cancelled.TryGetProperty("error", out var ec) ? ec.GetString()! : "");
+	if (!cancelled.GetProperty("success").GetBoolean())
+		continue;
+	var cancelTx = Transaction.Parse(cancelled.GetProperty("hexTransaction").GetString()!, net);
+	var cancelId = rpc.SendRawTransaction(cancelTx);
+	rpc.Generate(1);
+	Check($"{type} cancel mined: one output back to the wallet (1/12)", rpc.GetRawTransactionInfo(cancelId).Confirmations >= 1
+		&& cancelTx.Outputs.Count == 1 && cancelTx.Outputs[0].ScriptPubKey == A(1, 12).ScriptPubKey, cancelId.ToString());
+}
+
+// a WalletSpend plan declined on the Trezor
+{
+	var acc = master.Derive(new KeyPath("84'/1'/0'"));
+	var addr = acc.Derive(0).Derive(13).GetPublicKey().GetAddress(ScriptPubKeyType.Segwit, net);
+	var fid = rpc.SendToAddress(addr, Money.Coins(0.002m));
+	rpc.Generate(1);
+	var ftx = rpc.GetRawTransaction(fid);
+	var p = JsonDocument.Parse(ws.PlanPayment(JsonSerializer.Serialize(new
+	{
+		Network = "RegTest", Inputs = new[] { new { TxHex = ftx.ToHex(), Vout = ftx.Outputs.FindIndex(o => o.ScriptPubKey == addr.ScriptPubKey), Chain = 0, Index = 13 } },
+		Recipients = new[] { new { Address = payTo, AmountBtc = 0.001m } }, ChangeAddress = addr.ToString(), ChangeChain = 0, ChangeIndex = 13, FeeRateSatVb = 2m
+	}))).RootElement;
+	var no = JsonDocument.Parse(emu.WhileConfirming(() => ws.SignWithTrezor(device, p.GetProperty("plan").GetString()!, "BIP84"), yes: false)).RootElement;
+	Check("WalletSpend: a plan declined on the Trezor", !no.GetProperty("success").GetBoolean()
+		&& no.GetProperty("error").GetString() == "The payment was declined on the Trezor", no.ToString());
+	var wrongType = JsonDocument.Parse(ws.SignWithTrezor(device, p.GetProperty("plan").GetString()!, "BIP86")).RootElement;
+	Check("WalletSpend: a BIP84 coin signed as BIP86 is refused before the Trezor", !wrongType.GetProperty("success").GetBoolean()
+		&& wrongType.GetProperty("error").GetString()!.Contains("not of this Trezor wallet"), wrongType.ToString());
+}
+
 // the PIN: a locked Trezor asks it on its screen while the wallet waits (here typed by the controller)
 {
 	Check("emulator restarted empty (PIN test)", emu.Restart());
