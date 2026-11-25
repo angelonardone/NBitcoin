@@ -64,9 +64,13 @@ namespace TestTrezor
 			return r.TryGetProperty("response", out var s) && s.ValueKind == JsonValueKind.String ? Convert.FromBase64String(s.GetString()!) : null;
 		}
 
+		/// <summary>The PIN typed when the emulator asks it (WhileConfirming); null = none.</summary>
+		public string? Pin { get; set; }
+
 		/// <summary>
-		/// Runs action while a background loop answers the screens of the emulator: yes (or no) on every screen that is
-		/// not the home screen. Logs each new screen; saves a screenshot of each one in shotsDir if given.
+		/// Runs action while a background loop answers the screens of the emulator: the PIN (Pin) when it asks it, yes
+		/// (or no) on every other screen that is not the home screen. Logs each new screen; saves a screenshot of each
+		/// one in shotsDir if given.
 		/// </summary>
 		public T WhileConfirming<T>(Func<T> action, bool yes = true, string? shotsDir = null, string shotPrefix = "", List<string>? screens = null)
 		{
@@ -92,7 +96,9 @@ namespace TestTrezor
 							if (shotsDir != null && !home && Screenshot() is byte[] png)
 								File.WriteAllBytes(Path.Combine(shotsDir, $"{shotPrefix}{++n:00}.png"), png);
 						}
-						if (!home)
+						if (Pin != null && screen.Contains("PIN", StringComparison.OrdinalIgnoreCase) && !screen.Contains("wrong", StringComparison.OrdinalIgnoreCase))
+							Call(new { type = "emulator-input-pin", pin = Pin });
+						else if (!home)
 						{
 							if (yes)
 								PressYes();

@@ -29,11 +29,13 @@ var types = new[] { "BIP44", "BIP49", "BIP84", "BIP86" };
 
 if (args.Length > 0 && args[0] == "expected")
 {
-	// the first receiving and change addresses of each wallet type of the test words (for the UI test)
+	// the first receiving and change addresses of each wallet type of the test words, or of the words given (UI test)
+	var words = args.Length > 1 ? args[1] : TestMnemonic;
+	var root = new Mnemonic(words).DeriveExtKey();
 	var map = types.ToDictionary(t => t, t =>
 	{
 		var script = TrezorProcessor.ToScript(t);
-		var account = master.Derive(TrezorUtilityKeys.AccountPath(script, net));
+		var account = root.Derive(TrezorUtilityKeys.AccountPath(script, net));
 		var spk = script switch
 		{
 			TrezorScript.Legacy => ScriptPubKeyType.Legacy,
@@ -43,11 +45,11 @@ if (args.Length > 0 && args[0] == "expected")
 		};
 		return new
 		{
-			receiving = Enumerable.Range(0, 3).Select(i => account.Derive(0).Derive((uint)i).GetPublicKey().GetAddress(spk, net).ToString()).ToArray(),
-			change = Enumerable.Range(0, 3).Select(i => account.Derive(1).Derive((uint)i).GetPublicKey().GetAddress(spk, net).ToString()).ToArray()
+			receiving = Enumerable.Range(0, 20).Select(i => account.Derive(0).Derive((uint)i).GetPublicKey().GetAddress(spk, net).ToString()).ToArray(),
+			change = Enumerable.Range(0, 20).Select(i => account.Derive(1).Derive((uint)i).GetPublicKey().GetAddress(spk, net).ToString()).ToArray()
 		};
 	});
-	Console.WriteLine(JsonSerializer.Serialize(new { fingerprint = master.GetPublicKey().GetHDFingerPrint().ToString(), wallets = map }));
+	Console.WriteLine(JsonSerializer.Serialize(new { fingerprint = root.GetPublicKey().GetHDFingerPrint().ToString(), wallets = map }));
 	return 0;
 }
 
@@ -203,6 +205,29 @@ foreach (var type in types)
 	var foreign = JsonDocument.Parse(proc.SignTransaction(device, "RegTest", type,
 		JsonSerializer.Serialize(new[] { Input(c4, Addr(0, 9), 0, 8) }), payTo, "0.0005", Addr(1, 5).ToString(), 1, 5, "0.00001", false)).RootElement;
 	Check($"{type} a coin at another path is refused", !foreign.GetProperty("success").GetBoolean() && foreign.GetProperty("error").GetString()!.Contains("not of this Trezor wallet"), foreign.ToString());
+}
+
+// the PIN: a locked Trezor asks it on its screen while the wallet waits (here typed by the controller)
+{
+	Check("emulator wiped (PIN test)", emu.Call(new { type = "emulator-wipe" }).GetProperty("success").GetBoolean());
+	Check("emulator set up with PIN 1234", emu.Call(new { type = "emulator-setup", mnemonic = TestMnemonic, pin = "1234",
+		passphrase_protection = false, label = "DC Trezor Emu" }).GetProperty("success").GetBoolean());
+	using (var c = TrezorClient.Open())
+		c.LockDevice();
+	var locked = JsonDocument.Parse(proc.FindDevices()).RootElement.GetProperty("devices")[0];
+	Check("FindDevices: LOCKED", locked.GetProperty("state").GetString() == "LOCKED", locked.ToString());
+	var pinDevice = locked.GetProperty("device").GetString()!;
+	emu.Pin = "1234";
+	var screensPin = new List<string>();
+	var afterPin = JsonDocument.Parse(emu.WhileConfirming(() => proc.GetPublicInfo(pinDevice, "RegTest", "BIP86"), true, shots, "pin-", screensPin)).RootElement;
+	emu.Pin = null;
+	Check("GetPublicInfo of a locked Trezor waits for its PIN", afterPin.GetProperty("success").GetBoolean()
+		&& afterPin.GetProperty("fingerprint").GetString() == master.GetPublicKey().GetHDFingerPrint().ToString(), string.Join(" / ", screensPin));
+	Check("the Trezor asked the PIN on its screen", screensPin.Any(s => s.Contains("PIN", StringComparison.OrdinalIgnoreCase)));
+	Check("FindDevices: READY after the PIN", JsonDocument.Parse(proc.FindDevices()).RootElement.GetProperty("devices")[0].GetProperty("state").GetString() == "READY");
+	var keysPin = JsonDocument.Parse(proc.GetUtilityKeys(pinDevice, "RegTest", "BIP86")).RootElement;
+	Check("utility keys after the PIN, no PIN asked again", keysPin.GetProperty("success").GetBoolean()
+		&& keysPin.GetProperty("login").GetString() == TrezorUtilityKeys.FromMnemonic(TestMnemonic, TrezorScript.Taproot, net).Login);
 }
 
 // declined on the Trezor
