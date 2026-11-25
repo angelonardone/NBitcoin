@@ -303,6 +303,153 @@ namespace DistricutedCryptographyLib
 			catch (Exception e) { return Err(e); }
 		}
 
+		/// <summary>
+		/// Same as <see cref="SignSpendWithRuby"/> for a member whose keys live on a Trezor (2026-11-25,
+		/// docs/trezor-wallet.md): the library has only the member's chain-level extended PUBLIC keys; the Trezor
+		/// signs each fee level (one confirmation per level: the Trezor has no "fee options") after the user checks it.
+		/// Each coin goes to the Trezor as a P2SH-P2WSH multisig input (SPENDP2SHWITNESS with every member's key,
+		/// sorted, BIP67) with the WHOLE transaction that created it: <paramref name="prevTxsJson"/> = ["hex", ...]
+		/// (any order). The change goes with the same multisig keys, so the Trezor recognises it as the group's own
+		/// and does not show it - when every member gave his account key (groups made after 2026-11-13: the account
+		/// keys are the nodes, the same for both chains); otherwise the Trezor may show the change as one more output.
+		/// The Trezor's m/48'/coin'/0'/1' must give the member's two keys, else nothing is shown on it.
+		/// Declined on the Trezor -> {"success": false, "error": "The payment was declined on the Trezor"}.
+		/// </summary>
+		public static string SignSpendWithTrezor(GroupSDT group, string bundleJson, string device,
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson)
+		{
+			try
+			{
+				var net = GetNetwork(networkType);
+				var sg = ToSegWitGroup(group, net, out _);
+				var (receivingXpubs, changeXpubs) = ChainXpubs(group, net);
+				var bundle = FromJson(bundleJson, net);
+				var receiving = ExtPubKey.Parse((receivingExtPubKey ?? "").Trim(), net);
+				var change = ExtPubKey.Parse((changeExtPubKey ?? "").Trim(), net);
+				var prevTxs = new Dictionary<uint256, Transaction>();
+				foreach (var hex in JsonSerializer.Deserialize<List<string>>(string.IsNullOrWhiteSpace(prevTxsJson) ? "[]" : prevTxsJson, JsonIn) ?? new List<string>())
+				{
+					if (string.IsNullOrWhiteSpace(hex))
+						continue;
+					var tx = Transaction.Parse(hex.Trim(), net);
+					prevTxs[tx.GetHash()] = tx;
+				}
+				var coin = net.ChainName == ChainName.Mainnet ? "0'" : "1'";
+				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/1'");
+				var accounts = MemberAccounts(group, sg, net);
+
+				// the keys of a coin / of the change for the Trezor: the account keys of every member (the same nodes on
+				// both chains, so the change matches the coins) or, without them, the chain keys of every member
+				TrezorMultisig Multisig(bool isChange, int sequence) => accounts != null
+					? new TrezorMultisig { Nodes = accounts.Select(a => a.Xpub).ToList(), Suffix = new KeyPath(isChange ? 1u : 0u, (uint)sequence), M = sg.RequiredSignatures }
+					: new TrezorMultisig { Nodes = isChange ? changeXpubs : receivingXpubs, Suffix = new KeyPath((uint)sequence), M = sg.RequiredSignatures };
+
+				var info = TrezorProcessor.WithClient(device, c =>
+				{
+					var (account, fingerprint) = c.GetPublicKey(accountPath, net, TrezorScript.SegwitP2SH);
+					if (account.Derive(0).GetPublicKey() != receiving.GetPublicKey() || account.Derive(1).GetPublicKey() != change.GetPublicKey())
+						throw new InvalidOperationException("This Trezor does not hold the keys of this group member");
+					return SignExternal(sg, bundle, receiving, change, new RootedKeyPath(fingerprint, accountPath), finalPercent,
+						requests =>
+						{
+							var signedAll = new List<PSBT>();
+							var maxSeq = bundle.Inputs.Select(x => x.Sequence).DefaultIfEmpty(0).Max() + 1000;
+							foreach (var request in requests)
+							{
+								var tx = request.GetGlobalTransaction();
+								var inputs = new List<TrezorSignInput>();
+								var pubKeys = new List<PubKey>();
+								for (int i = 0; i < bundle.Inputs.Count; i++)
+								{
+									var bi = bundle.Inputs[i];
+									var outpoint = tx.Inputs[i].PrevOut;
+									if (!prevTxs.TryGetValue(outpoint.Hash, out var prev))
+										throw new InvalidOperationException($"The transaction of the coin {outpoint} is missing (the Trezor checks its amount with it)");
+									inputs.Add(new TrezorSignInput
+									{
+										PrevTx = prev,
+										PrevIndex = outpoint.N,
+										Path = accountPath.Derive(bi.IsChange ? 1u : 0u).Derive((uint)bi.Sequence),
+										Sequence = tx.Inputs[i].Sequence.Value,
+										Multisig = Multisig(bi.IsChange, bi.Sequence)
+									});
+									pubKeys.Add((bi.IsChange ? change : receiving).Derive((uint)bi.Sequence).PubKey);
+								}
+								var outputs = new List<TrezorSignOutput>();
+								foreach (var o in tx.Outputs)
+								{
+									var changeSeq = -1;
+									for (int seq = 0; seq <= maxSeq && changeSeq < 0; seq++)
+										if (sg.GetMultiSig(seq, true).Address.ScriptPubKey == o.ScriptPubKey)
+											changeSeq = seq;
+									outputs.Add(changeSeq >= 0
+										? new TrezorSignOutput { ChangePath = accountPath.Derive(1).Derive((uint)changeSeq), Multisig = Multisig(true, changeSeq), Amount = o.Value }
+										: new TrezorSignOutput { Address = o.ScriptPubKey.GetDestinationAddress(net)?.ToString() ?? throw new InvalidOperationException("An output without address"), Amount = o.Value });
+								}
+								var signatures = c.SignTxSignatures(net, TrezorScript.SegwitP2SH, inputs, outputs, (uint)tx.Version, tx.LockTime.Value);
+								var signed = request.Clone();
+								for (int i = 0; i < inputs.Count; i++)
+									signed.Inputs[i].PartialSigs[pubKeys[i]] = new TransactionSignature(new NBitcoin.Crypto.ECDSASignature(signatures[i]), SigHash.All);
+								signedAll.Add(signed);
+							}
+							return signedAll;
+						});
+				});
+				string txHex = "", txId = "";
+				decimal feeBtc = 0m;
+				int vsize = 0;
+				if (finalPercent >= 0)
+				{
+					var tx = SegWitMultiSigSpend.Finalize(sg, bundle, finalPercent);
+					txHex = tx.ToHex();
+					txId = tx.GetHash().ToString();
+					feeBtc = info.Fees[0].ToDecimal(MoneyUnit.BTC);
+					vsize = tx.GetVirtualSize();
+				}
+				return JsonSerializer.Serialize(new
+				{
+					success = true,
+					error = "",
+					bundle = ToJson(bundle),
+					signatures = info.Signatures,
+					required = info.Required,
+					complete = info.Complete,
+					txHex,
+					txId,
+					feeBtc,
+					vsize
+				});
+			}
+			catch (TrezorException e) when (e.Cancelled)
+			{
+				return Err("The payment was declined on the Trezor");
+			}
+			catch (TrezorException e)
+			{
+				return Err(TrezorProcessor.Friendly(e));
+			}
+			catch (Exception e) { return Err(e); }
+		}
+
+		/// <summary>The receiving and change chain keys of every member, in the order of the group (as ToSegWitGroup).</summary>
+		private static (List<ExtPubKey> Receiving, List<ExtPubKey> Change) ChainXpubs(GroupSDT group, Network net)
+		{
+			var receiving = new List<ExtPubKey>();
+			var change = new List<ExtPubKey>();
+			void Add(string? r, string? c)
+			{
+				if (string.IsNullOrWhiteSpace(r) || string.IsNullOrWhiteSpace(c))
+					return;
+				receiving.Add(ExtPubKey.Parse(r.Trim(), net));
+				change.Add(ExtPubKey.Parse(c.Trim(), net));
+			}
+			Add(group.ExtPubKeyMultiSigReceiving, group.ExtPubKeyMultiSigChange);
+			foreach (var c in group.Contact ?? new List<ContactItem>())
+				if (c != null)
+					Add(c.ExtPubKeyMultiSigReceiving, c.ExtPubKeyMultiSigChange);
+			return (receiving, change);
+		}
+
 		internal sealed class MemberAccount
 		{
 			public HDFingerprint Fingerprint { get; set; }

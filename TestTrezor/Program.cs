@@ -108,9 +108,18 @@ var otherId = JsonDocument.Parse(proc.GetPublicInfo("0000NOTCONNECTED@127.0.0.1:
 Check("a wallet of another device id uses the only Trezor connected (the KB checks the fingerprint)",
 	otherId.GetProperty("success").GetBoolean() && otherId.GetProperty("fingerprint").GetString() == master.GetPublicKey().GetHDFingerPrint().ToString(), otherId.ToString().Length > 200 ? "" : otherId.ToString());
 
-var rpcUri = new Uri(args.Length > 0 ? args[0] : "http://dc:dcregtest@127.0.0.1:18443");
+var rpcUri = new Uri(args.FirstOrDefault(x => x.StartsWith("http")) ?? "http://dc:dcregtest@127.0.0.1:18443");
+var onlyLegacy = args.Contains("legacy");
 var rpc = new RPCClient(rpcUri.UserInfo, new Uri($"{rpcUri.Scheme}://{rpcUri.Host}:{rpcUri.Port}/wallet/miner"), net);
 var payTo = rpc.GetNewAddress().ToString();
+
+// "legacy": only the Legacy MultiSig tests with a Trezor member
+if (onlyLegacy)
+{
+	LegacyTests.Run(device, TestMnemonic, rpc, emu, Check, shots);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
+}
 
 string Variant(JsonElement extKeyInfo, string type) => type switch
 {
@@ -304,6 +313,8 @@ foreach (var type in types)
 	Check("WalletSpend: a BIP84 coin signed as BIP86 is refused before the Trezor", !wrongType.GetProperty("success").GetBoolean()
 		&& wrongType.GetProperty("error").GetString()!.Contains("not of this Trezor wallet"), wrongType.ToString());
 }
+
+LegacyTests.Run(device, TestMnemonic, rpc, emu, Check, shots);
 
 // the PIN: a locked Trezor asks it on its screen while the wallet waits (here typed by the controller)
 {

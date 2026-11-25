@@ -76,6 +76,14 @@ namespace DistricutedCryptographyLib
 			return LegacyMultiSig.SignSpendWithRuby(_group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType);
 		}
 
+		// The same as SignLegacySpendWithRuby for a member whose keys live on a Trezor (2026-11-25): prevTxsJson =
+		// ["hex", ...] the transactions that created the coins of the payment (the Trezor checks their amounts).
+		public string SignLegacySpendWithTrezor(string bundleJson, string device, string receivingExtPubKey,
+			string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson)
+		{
+			return LegacyMultiSig.SignSpendWithTrezor(_group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, prevTxsJson);
+		}
+
 		// Finalize one level of a bundle that already has the required signatures.
 		public string FinalizeLegacySpend(string bundleJson, int percent, string networkType)
 		{

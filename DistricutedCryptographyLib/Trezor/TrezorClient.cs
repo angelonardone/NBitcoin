@@ -96,7 +96,22 @@ namespace DistricutedCryptographyLib
 		/// <summary>Full path from the master, e.g. m/84'/1'/0'/0/5.</summary>
 		public KeyPath Path { get; init; } = null!;
 		public uint Sequence { get; init; } = 0xFFFFFFFF;
+		/// <summary>A multisig coin (Legacy MultiSig, P2SH-P2WSH): the keys of every member; null = single key.</summary>
+		public TrezorMultisig? Multisig { get; init; }
 		public TxOut PrevOut => PrevTx.Outputs[(int)PrevIndex];
+	}
+
+	/// <summary>
+	/// The MultisigRedeemScriptType of a coin or change output: the extended public keys of every member ("nodes"), the
+	/// non-hardened path under each of them (Suffix, the same for all), the number of signatures (M) and the keys sorted
+	/// lexicographically (BIP67, as SegWitMultiSigGroup builds the script). The Trezor derives the script from them and
+	/// recognises a change output with the same nodes as its own.
+	/// </summary>
+	public sealed class TrezorMultisig
+	{
+		public IReadOnlyList<ExtPubKey> Nodes { get; init; } = Array.Empty<ExtPubKey>();
+		public KeyPath Suffix { get; init; } = new KeyPath();
+		public int M { get; init; }
 	}
 
 	/// <summary>
@@ -108,6 +123,8 @@ namespace DistricutedCryptographyLib
 		public string? Address { get; init; }
 		public KeyPath? ChangePath { get; init; }
 		public byte[]? OpReturnData { get; init; }
+		/// <summary>The change of a multisig (with ChangePath): the same nodes as the coins.</summary>
+		public TrezorMultisig? Multisig { get; init; }
 		public Money Amount { get; init; } = Money.Zero;
 	}
 
@@ -417,6 +434,28 @@ namespace DistricutedCryptographyLib
 		public Transaction SignTx(Network network, TrezorScript script, IReadOnlyList<TrezorSignInput> inputs,
 			IReadOnlyList<TrezorSignOutput> outputs, uint version = 2, uint lockTime = 0)
 		{
+			var (serialized, _) = SignTxCore(network, script, inputs, outputs, version, lockTime);
+			return Transaction.Parse(Convert.ToHexString(serialized), network);
+		}
+
+		/// <summary>
+		/// The same as SignTx, but returns the signature the Trezor made for each input (DER, without the sighash byte;
+		/// SIGHASH_ALL): for multisig coins, whose transaction is complete only with the other members' signatures.
+		/// </summary>
+		public IReadOnlyDictionary<int, byte[]> SignTxSignatures(Network network, TrezorScript script, IReadOnlyList<TrezorSignInput> inputs,
+			IReadOnlyList<TrezorSignOutput> outputs, uint version = 2, uint lockTime = 0)
+		{
+			var (_, signatures) = SignTxCore(network, script, inputs, outputs, version, lockTime);
+			for (int i = 0; i < inputs.Count; i++)
+				if (!signatures.ContainsKey(i))
+					throw new TrezorException(0, $"The Trezor did not sign input {i}");
+			return signatures;
+		}
+
+		private (byte[] Serialized, Dictionary<int, byte[]> Signatures) SignTxCore(Network network, TrezorScript script,
+			IReadOnlyList<TrezorSignInput> inputs, IReadOnlyList<TrezorSignOutput> outputs, uint version, uint lockTime)
+		{
+			var signatures = new Dictionary<int, byte[]>();
 			var prevTxs = new Dictionary<string, Transaction>(StringComparer.OrdinalIgnoreCase);
 			foreach (var i in inputs)
 				prevTxs[i.PrevTx.GetHash().ToString()] = i.PrevTx;
@@ -437,6 +476,8 @@ namespace DistricutedCryptographyLib
 				var part = reply.Message(3);
 				if (part?.Bytes(3) is byte[] chunk)
 					serialized.Write(chunk);
+				if (part?.Bytes(2) is byte[] signature && part.UInt(1) is ulong signatureIndex)
+					signatures[(int)signatureIndex] = signature;
 				var requestType = (int)(reply.UInt(1) ?? TxInput);
 				if (requestType == TxFinished)
 					break;
@@ -478,16 +519,43 @@ namespace DistricutedCryptographyLib
 				}
 				(type, reply) = Call(MsgTxAck, ack);
 			}
-			return Transaction.Parse(Convert.ToHexString(serialized.ToArray()), network);
+			return (serialized.ToArray(), signatures);
 		}
 
-		private static ProtoWriter InputMessage(TrezorSignInput input, TrezorScript script) => new ProtoWriter()
-			.UInts(1, input.Path.Indexes)
-			.Bytes(2, HashBytes(input.PrevTx.GetHash()))
-			.UInt(3, input.PrevIndex)
-			.UInt(5, input.Sequence)
-			.UInt(6, (ulong)InputScriptType(script))
-			.UInt(8, (ulong)input.PrevOut.Value.Satoshi);
+		private static ProtoWriter InputMessage(TrezorSignInput input, TrezorScript script)
+		{
+			var msg = new ProtoWriter()
+				.UInts(1, input.Path.Indexes)
+				.Bytes(2, HashBytes(input.PrevTx.GetHash()))
+				.UInt(3, input.PrevIndex)
+				.UInt(5, input.Sequence)
+				.UInt(6, (ulong)InputScriptType(script))
+				.UInt(8, (ulong)input.PrevOut.Value.Satoshi);
+			if (input.Multisig != null)
+				msg.Message(7, MultisigMessage(input.Multisig));
+			return msg;
+		}
+
+		// MultisigRedeemScriptType: nodes (4), m (3), address_n (5), pubkeys_order LEXICOGRAPHIC (6 = 1)
+		private static ProtoWriter MultisigMessage(TrezorMultisig ms)
+		{
+			var msg = new ProtoWriter();
+			foreach (var node in ms.Nodes)
+				msg.Message(4, NodeMessage(node));
+			return msg.UInt(3, (ulong)ms.M).UInts(5, ms.Suffix.Indexes).UInt(6, 1);
+		}
+
+		// HDNodeType: depth (1), parent fingerprint as a big-endian uint32 (2), child (3), chain code (4), public key (6)
+		private static ProtoWriter NodeMessage(ExtPubKey node)
+		{
+			var fp = node.ParentFingerprint.ToBytes();
+			return new ProtoWriter()
+				.UInt(1, node.Depth)
+				.UInt(2, ((uint)fp[0] << 24) | ((uint)fp[1] << 16) | ((uint)fp[2] << 8) | fp[3])
+				.UInt(3, node.Child)
+				.Bytes(4, node.ChainCode)
+				.Bytes(6, node.PubKey.ToBytes());
+		}
 
 		private static ProtoWriter OutputMessage(TrezorSignOutput output, TrezorScript script)
 		{
@@ -495,7 +563,11 @@ namespace DistricutedCryptographyLib
 			if (output.OpReturnData != null)
 				msg.UInt(3, 0).UInt(4, 3).Bytes(6, output.OpReturnData); // PAYTOOPRETURN
 			else if (output.ChangePath != null)
+			{
 				msg.UInts(2, output.ChangePath.Indexes).UInt(3, (ulong)output.Amount.Satoshi).UInt(4, (ulong)ChangeScriptType(script));
+				if (output.Multisig != null)
+					msg.Message(5, MultisigMessage(output.Multisig));
+			}
 			else
 				msg.String(1, output.Address ?? throw new ArgumentException("An output without address")).UInt(3, (ulong)output.Amount.Satoshi).UInt(4, 0);
 			return msg;
