@@ -22,6 +22,10 @@ if (args.Length > 0 && args[0].StartsWith("musig2"))
 if (args.Length > 0 && args[0].StartsWith("multisig"))
 	return MultiSigSpike.Run(args);
 
+// The personal wallet payments (WalletSpend: RBF, bump, cancel, several recipients, OP_RETURN): see WalletSpendSpike.cs.
+if (args.Length > 0 && args[0].StartsWith("walletspend"))
+	return WalletSpendSpike.Run(args);
+
 // Offline checks of the Delegated multisig with pre-signed fee levels: see DelegatedSpike.cs.
 if (args.Length > 0 && args[0].StartsWith("delegated"))
 	return DelegatedSpike.Run(args);
