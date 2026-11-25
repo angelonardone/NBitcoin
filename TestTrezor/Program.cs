@@ -87,9 +87,16 @@ Check("emulator restarted empty", emu.Restart());
 Check("emulator set up with the test words", emu.Call(new { type = "emulator-setup", mnemonic = TestMnemonic, pin = "",
 	passphrase_protection = false, label = "DC Trezor Emu" }).GetProperty("success").GetBoolean());
 
-var found = JsonDocument.Parse(proc.FindDevices()).RootElement;
+// the emulator is reached only through FindEmulators (RegTest): FindDevices lists real Trezors on the Bridge of Trezor
+// Suite and leaves emulators out even when that Bridge is the emulator's
+Environment.SetEnvironmentVariable("DC_TREZOR_BRIDGE", "http://127.0.0.1:21328");
+var asReal = JsonDocument.Parse(proc.FindDevices()).RootElement;
+Environment.SetEnvironmentVariable("DC_TREZOR_BRIDGE", null);
+Check("FindDevices leaves the emulator out", asReal.GetProperty("devices").GetArrayLength() == 0, asReal.ToString());
+var found = JsonDocument.Parse(proc.FindEmulators("")).RootElement;
 var devices = found.GetProperty("devices");
-Check("FindDevices sees the emulator", devices.GetArrayLength() >= 1, found.ToString());
+Check("FindEmulators sees the emulator (device id@127.0.0.1:21328)", devices.GetArrayLength() >= 1
+	&& devices[0].GetProperty("device").GetString()!.EndsWith("@127.0.0.1:21328"), found.ToString());
 var device = devices[0].GetProperty("device").GetString()!;
 Check("device state READY", devices[0].GetProperty("state").GetString() == "READY", devices[0].ToString());
 
@@ -97,7 +104,7 @@ var status = JsonDocument.Parse(proc.Status(device)).RootElement;
 Check("Status", status.GetProperty("success").GetBoolean(), status.ToString());
 var wrongDevice = JsonDocument.Parse(proc.Status("0000NOTCONNECTED")).RootElement;
 Check("Status of a Trezor that is not connected fails", !wrongDevice.GetProperty("success").GetBoolean(), wrongDevice.GetProperty("error").GetString()!);
-var otherId = JsonDocument.Parse(proc.GetPublicInfo("0000NOTCONNECTED", "RegTest", "BIP86")).RootElement;
+var otherId = JsonDocument.Parse(proc.GetPublicInfo("0000NOTCONNECTED@127.0.0.1:21328", "RegTest", "BIP86")).RootElement;
 Check("a wallet of another device id uses the only Trezor connected (the KB checks the fingerprint)",
 	otherId.GetProperty("success").GetBoolean() && otherId.GetProperty("fingerprint").GetString() == master.GetPublicKey().GetHDFingerPrint().ToString(), otherId.ToString().Length > 200 ? "" : otherId.ToString());
 
@@ -303,9 +310,9 @@ foreach (var type in types)
 	Check("emulator restarted empty (PIN test)", emu.Restart());
 	Check("emulator set up with PIN 1234", emu.Call(new { type = "emulator-setup", mnemonic = TestMnemonic, pin = "1234",
 		passphrase_protection = false, label = "DC Trezor Emu" }).GetProperty("success").GetBoolean());
-	using (var c = TrezorClient.Open())
+	using (var c = TrezorClient.Open(null, new[] { "http://127.0.0.1:21328" }))
 		c.LockDevice();
-	var locked = JsonDocument.Parse(proc.FindDevices()).RootElement.GetProperty("devices")[0];
+	var locked = JsonDocument.Parse(proc.FindEmulators("127.0.0.1:21328")).RootElement.GetProperty("devices")[0];
 	Check("FindDevices: LOCKED", locked.GetProperty("state").GetString() == "LOCKED", locked.ToString());
 	var pinDevice = locked.GetProperty("device").GetString()!;
 	emu.Pin = "1234";
@@ -315,7 +322,7 @@ foreach (var type in types)
 	Check("GetPublicInfo of a locked Trezor waits for its PIN", afterPin.GetProperty("success").GetBoolean()
 		&& afterPin.GetProperty("fingerprint").GetString() == master.GetPublicKey().GetHDFingerPrint().ToString(), string.Join(" / ", screensPin));
 	Check("the Trezor asked the PIN on its screen", screensPin.Any(s => s.Contains("PIN", StringComparison.OrdinalIgnoreCase)));
-	Check("FindDevices: READY after the PIN", JsonDocument.Parse(proc.FindDevices()).RootElement.GetProperty("devices")[0].GetProperty("state").GetString() == "READY");
+	Check("FindDevices: READY after the PIN", JsonDocument.Parse(proc.FindEmulators("127.0.0.1:21328")).RootElement.GetProperty("devices")[0].GetProperty("state").GetString() == "READY");
 	var keysPin = JsonDocument.Parse(proc.GetUtilityKeys(pinDevice, "RegTest", "BIP86")).RootElement;
 	Check("utility keys after the PIN, no PIN asked again", keysPin.GetProperty("success").GetBoolean()
 		&& keysPin.GetProperty("login").GetString() == TrezorUtilityKeys.FromMnemonic(TestMnemonic, TrezorScript.Taproot, net).Login);

@@ -34,11 +34,25 @@ namespace DistricutedCryptographyLib
 			_ => e.Message
 		};
 
+		/// <summary>
+		/// A device text: "id" = a real Trezor on the Bridge of Trezor Suite; "id@host:port" = a Trezor of the emulator,
+		/// on the Bridge at host:port (RegTest only, see FindEmulators).
+		/// </summary>
+		internal static (string Id, IEnumerable<string>? BridgeUrls) ParseDevice(string device)
+		{
+			device = (device ?? "").Trim();
+			var at = device.IndexOf('@');
+			if (at < 0)
+				return (device, null);
+			return (device[..at], new[] { TrezorBridge.UrlOf(device[(at + 1)..]) });
+		}
+
 		internal static T WithClient<T>(string device, Func<TrezorClient, T> action)
 		{
+			var (id, urls) = ParseDevice(device);
 			// the Trezor of the wallet, or the only one connected (its device id changes when it is wiped and restored):
 			// the KB checks the master fingerprint, and the coins of a payment are checked against the Trezor's account
-			using var client = TrezorClient.OpenOrOnly(device);
+			using var client = TrezorClient.OpenOrOnly(id, urls);
 			if (client.Features.BootloaderMode)
 				throw new TrezorException(0, "The Trezor is in bootloader mode: restart it (or finish the firmware update in Trezor Suite)");
 			if (!client.Features.Initialized)
@@ -66,19 +80,47 @@ namespace DistricutedCryptographyLib
 
 		// ---------------------------------------------------------------- devices
 
+		private static string StateOf(TrezorFeatures f) =>
+			f.BootloaderMode ? "BOOTLOADER" : !f.Initialized ? "UNINIT" : f.Unlocked ? "READY" : "LOCKED";
+
 		/// <summary>
-		/// The Trezors the Trezor Bridge sees: {"success", "error", "devices": [{"device" (device id), "version"
-		/// ("Trezor Safe 5 'label' 2.13.1"), "state" (READY, LOCKED, UNINIT, BOOTLOADER)}]}. No Bridge = no devices.
+		/// The real Trezors the Bridge of Trezor Suite sees: {"success", "error", "devices": [{"device" (device id),
+		/// "version" ("Trezor Safe 5 'label' 2.13.1"), "state" (READY, LOCKED, UNINIT, BOOTLOADER)}]}. No Bridge = no
+		/// devices (and the reason in "error"). Emulators are left out: they are for RegTest only (FindEmulators).
 		/// </summary>
 		public string FindDevices()
 		{
 			try
 			{
-				var devices = TrezorClient.ListDevices().Select(d => new
+				var devices = TrezorClient.ListDevices().Where(d => !d.Features.FromEmulator).Select(d => new
 				{
 					device = d.Features.DeviceId,
-					version = d.Features.DisplayName + " " + d.Features.Version + (d.Features.FromEmulator ? " (emulator)" : ""),
-					state = d.Features.BootloaderMode ? "BOOTLOADER" : !d.Features.Initialized ? "UNINIT" : d.Features.Unlocked ? "READY" : "LOCKED"
+					version = d.Features.DisplayName + " " + d.Features.Version,
+					state = StateOf(d.Features)
+				}).ToList();
+				return Ok(new { success = true, error = "", devices });
+			}
+			catch (Exception e)
+			{
+				return Ok(new { success = true, error = Friendly(e), devices = new List<object>() });
+			}
+		}
+
+		/// <summary>
+		/// The Trezors of the emulator (trezor-user-env) on the Bridge at address ("host:port"; empty = 127.0.0.1:21328),
+		/// for RegTest tests: same JSON as FindDevices, "device" = "id@host:port" (the wallet keeps it, so it always
+		/// talks to that Bridge). Nothing there = no devices.
+		/// </summary>
+		public string FindEmulators(string address)
+		{
+			address = string.IsNullOrWhiteSpace(address) ? TrezorBridge.DefaultEmulatorAddress : address.Trim();
+			try
+			{
+				var devices = TrezorClient.ListDevices(new[] { TrezorBridge.UrlOf(address) }).Select(d => new
+				{
+					device = d.Features.DeviceId + "@" + address,
+					version = d.Features.DisplayName + " " + d.Features.Version + " (emulator " + address + ")",
+					state = StateOf(d.Features)
 				}).ToList();
 				return Ok(new { success = true, error = "", devices });
 			}
@@ -93,7 +135,8 @@ namespace DistricutedCryptographyLib
 		{
 			try
 			{
-				using var c = TrezorClient.Open(device);
+				var (id, urls) = ParseDevice(device);
+				using var c = TrezorClient.Open(id, urls);
 				var f = c.Features;
 				return Ok(new
 				{

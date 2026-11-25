@@ -19,7 +19,11 @@ namespace DistricutedCryptographyLib
 	/// </summary>
 	public sealed class TrezorBridge
 	{
-		/// <summary>Where a Bridge is looked for, in order (DC_TREZOR_BRIDGE overrides it: one URL or several separated by ';').</summary>
+		/// <summary>
+		/// Where the Bridge of real Trezors is looked for: the Bridge of Trezor Suite, 127.0.0.1:21325 (DC_TREZOR_BRIDGE
+		/// overrides it: one URL or several separated by ';'). The emulator's Bridge (trezor-user-env, RegTest only) is
+		/// not here: a device of the emulator carries its Bridge address (see TrezorProcessor, "id@host:port").
+		/// </summary>
 		public static IReadOnlyList<string> DefaultUrls
 		{
 			get
@@ -27,8 +31,19 @@ namespace DistricutedCryptographyLib
 				var env = Environment.GetEnvironmentVariable("DC_TREZOR_BRIDGE");
 				if (!string.IsNullOrWhiteSpace(env))
 					return env.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-				return new[] { "http://127.0.0.1:21325", "http://127.0.0.1:21328" };
+				return new[] { "http://127.0.0.1:21325" };
 			}
+		}
+
+		/// <summary>The default address of the emulator's Bridge (trezor-user-env node bridge).</summary>
+		public const string DefaultEmulatorAddress = "127.0.0.1:21328";
+
+		/// <summary>"host:port" (or a URL) -> "http://host:port".</summary>
+		public static string UrlOf(string address)
+		{
+			address = (address ?? "").Trim().TrimEnd('/');
+			return address.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || address.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+				? address : "http://" + address;
 		}
 
 		private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
