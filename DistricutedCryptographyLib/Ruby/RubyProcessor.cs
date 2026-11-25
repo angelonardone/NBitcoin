@@ -284,7 +284,7 @@ namespace DistricutedCryptographyLib
 
 		// The public fields of the GeneXus SDT ExtKeyInfo, as NBitcoin.CreateExtKey fills them (the private ones empty,
 		// as after Wallet.cleanPrivateKeys).
-		private static object PublicExtKeyInfo(ExtPubKey xpub, string keyPath, Network network)
+		internal static object PublicExtKeyInfo(ExtPubKey xpub, string keyPath, Network network)
 		{
 			string Versioned(byte[] main, byte[] test)
 			{
