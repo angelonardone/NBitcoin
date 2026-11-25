@@ -82,7 +82,8 @@ if (shots != null)
 using var emu = new Emulator();
 var proc = new TrezorProcessor();
 // a known emulator: wiped, then the test words with no PIN and no passphrase (a new device id each run)
-Check("emulator wiped", emu.Call(new { type = "emulator-wipe" }).GetProperty("success").GetBoolean());
+// emulator-start with wipe (a new emulator process): emulator-wipe sometimes never answers and hangs the controller
+Check("emulator restarted empty", emu.Restart());
 Check("emulator set up with the test words", emu.Call(new { type = "emulator-setup", mnemonic = TestMnemonic, pin = "",
 	passphrase_protection = false, label = "DC Trezor Emu" }).GetProperty("success").GetBoolean());
 
@@ -209,7 +210,7 @@ foreach (var type in types)
 
 // the PIN: a locked Trezor asks it on its screen while the wallet waits (here typed by the controller)
 {
-	Check("emulator wiped (PIN test)", emu.Call(new { type = "emulator-wipe" }).GetProperty("success").GetBoolean());
+	Check("emulator restarted empty (PIN test)", emu.Restart());
 	Check("emulator set up with PIN 1234", emu.Call(new { type = "emulator-setup", mnemonic = TestMnemonic, pin = "1234",
 		passphrase_protection = false, label = "DC Trezor Emu" }).GetProperty("success").GetBoolean());
 	using (var c = TrezorClient.Open())

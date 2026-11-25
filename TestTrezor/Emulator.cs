@@ -54,6 +54,19 @@ namespace TestTrezor
 			return (title + " | " + body).Replace("\n", " ");
 		}
 
+		/// <summary>
+		/// A new, empty emulator (emulator-start with wipe) of DC_TREZOR_MODEL / DC_TREZOR_VERSION (default T3T1 = Safe 5,
+		/// 2.13.1), and the node Bridge. Preferred to emulator-wipe, which sometimes never answers (2026-11-25).
+		/// </summary>
+		public bool Restart()
+		{
+			var model = Environment.GetEnvironmentVariable("DC_TREZOR_MODEL") ?? "T3T1";
+			var version = Environment.GetEnvironmentVariable("DC_TREZOR_VERSION") ?? "2.13.1";
+			var ok = Call(new { type = "emulator-start", model, version, wipe = true, save_screenshots = true }).GetProperty("success").GetBoolean();
+			Call(new { type = "bridge-start", version = "node-bridge" });
+			return ok;
+		}
+
 		public void PressYes() => Call(new { type = "emulator-press-yes" });
 
 		public void PressNo() => Call(new { type = "emulator-press-no" });
