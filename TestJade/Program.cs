@@ -99,6 +99,9 @@ Check("PairWalletOracle on a Jade without PIN", paired.GetProperty("success").Ge
 using (var c = Raw())
 	c.DebugSetMnemonic(TestMnemonic);
 RubyProcessor.Disconnect(Device);
+// the words entered on the Jade, no PIN yet (it waits for the app to set it): a new oracle is still accepted
+var pairedWords = J(proc.PairWalletOracle(Device, oracleKey, encryptedOracle));
+Check("PairWalletOracle on a Jade with its words and no PIN yet", pairedWords.GetProperty("success").GetBoolean(), Short(pairedWords));
 var first = J(proc.Unlock(Device, "RegTest", "wallet", oracleKey, encryptedOracle));
 Check("Unlock (wallet oracle): PIN set through the wallet's oracle", first.GetProperty("success").GetBoolean() && first.GetProperty("unlocked").GetBoolean(), Short(first));
 encryptedOracle = first.GetProperty("encryptedOracle").GetString()!;

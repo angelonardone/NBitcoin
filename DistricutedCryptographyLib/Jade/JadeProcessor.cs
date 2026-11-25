@@ -161,8 +161,11 @@ namespace DistricutedCryptographyLib
 				var oracle = RubyProcessor.DecryptOracle(oracleKey, encryptedOracle);
 				return WithJade(device, c =>
 				{
-					var state = Convert.ToString(V(c.GetVersionInfo(), "JADE_STATE")) ?? "";
-					if (state != "UNINIT")
+					// the firmware accepts a new oracle while the Jade has no PIN: new, factory-reset, or with its words
+					// entered on the Jade and waiting for the app to set the PIN (state READY/TEMP, JADE_HAS_PIN false)
+					var info = c.GetVersionInfo();
+					var hasPin = V(info, "JADE_HAS_PIN") is bool b ? b : (Convert.ToString(V(info, "JADE_STATE")) ?? "") != "UNINIT";
+					if (hasPin)
 						return Ok(new
 						{
 							success = false,
