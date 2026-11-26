@@ -6,6 +6,8 @@
 //                                             screen and types PIN 012345 by itself) at tcp:127.0.0.1:30160 and the
 //                                             RegTest node (http://dc:dcregtest@127.0.0.1:18443, wallet "miner")
 //   dotnet run -c Release -- live           + the Blockstream oracle: the PIN set and checked through https://j8d.io
+//   dotnet run -c Release -- decline [dir]  what is declined on the Jade: the INTERACTIVE emulator 30161/30162 (DeclineTests.cs)
+//   dotnet run -c Release -- legacy         only Legacy MultiSig (P2SH-P2WSH) with a Jade member (after the oracle setup)
 //
 // Never run this on a real Jade: it wipes the device (debug_clean_reset, debug firmware only).
 
@@ -13,6 +15,7 @@ using System.Text.Json;
 using DistricutedCryptographyLib;
 using NBitcoin;
 using NBitcoin.RPC;
+using TestJade;
 
 const string TestMnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
 // BIP85 test vector words (bip-0085): the 24-word child at index 0 of this xprv
@@ -57,6 +60,14 @@ var types = new[] { "BIP44", "BIP49", "BIP84", "BIP86" };
 	Check("Ruby detected by version", !JadeProcessor.IsOfficial(new Dictionary<string, object?> { ["JADE_VERSION"] = "ruby-1.0.1" }));
 	Check("Ruby detected by JADE_INTERFACE", !JadeProcessor.IsOfficial(new Dictionary<string, object?> { ["JADE_VERSION"] = "1", ["JADE_INTERFACE"] = "SERIAL" }));
 	Check("oracle modes", JadeOracle.Mode("") == "blockstream" && JadeOracle.Mode("Wallet") == "wallet");
+}
+if (args.Contains("decline"))
+{
+	var declineRpc = new RPCClient("dc:dcregtest", new Uri("http://127.0.0.1:18443/wallet/miner"), Network.RegTest);
+	var shotsDir = args.SkipWhile(a => a != "decline").Skip(1).FirstOrDefault();
+	DeclineTests.Run(TestMnemonic, declineRpc, Check, shotsDir);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
 }
 if (args.Contains("offline"))
 {
@@ -136,7 +147,7 @@ Check("GetUtilityWords = BIP85 24 words index 17475 of the words", uw.GetPropert
 var rpcUri = new Uri(args.FirstOrDefault(x => x.StartsWith("http")) ?? "http://dc:dcregtest@127.0.0.1:18443");
 var rpc = new RPCClient(rpcUri.UserInfo, new Uri($"{rpcUri.Scheme}://{rpcUri.Host}:{rpcUri.Port}/wallet/miner"), net);
 var ws = new WalletSpend();
-foreach (var type in types)
+foreach (var type in args.Contains("legacy") ? Array.Empty<string>() : types)
 {
 	Console.WriteLine($"--- {type}");
 	var script = TrezorProcessor.ToScript(type);
@@ -247,6 +258,119 @@ foreach (var type in types)
 	var foreign = J(ws.SignWithJade(Device, fp.GetProperty("plan").GetString()!, type));
 	Check($"{type} a coin at another path is refused", !foreign.GetProperty("success").GetBoolean()
 		&& foreign.GetProperty("error").GetString()!.Contains("not of this Jade wallet"), Short(foreign));
+}
+
+// ---- Legacy MultiSig (P2SH-P2WSH, BIP48) with a Jade member (2026-11-26): the library has only the Jade member's chain
+// xpubs; the Jade signs each fee level (register_multisig + one sign_psbt per level). Two software members A and B.
+{
+	Console.WriteLine("--- Legacy MultiSig with a Jade member");
+	var legacyPath = KeyPath.Parse("m/48'/1'/0'/1'");
+	var masterA = new ExtKey();
+	var masterB = new ExtKey();
+	var a = masterA.Derive(legacyPath);
+	var b = masterB.Derive(legacyPath);
+	var jadeAccount = master.Derive(legacyPath).Neuter();
+	string X(ExtPubKey k) => k.ToString(net);
+	string Origin(HDFingerprint fp, ExtPubKey account) => $"[{fp}/48'/1'/0'/1']{X(account)}";
+	GroupSDT Group(int k, bool withAccounts) => new GroupSDT
+	{
+		GroupId = Guid.NewGuid(), GroupType = 50, GroupName = withAccounts ? "JadeReg" : "Legacy with Jade", AmIGroupOwner = true, IsActive = true,
+		MinimumShares = (short)k,
+		ExtPubKeyMultiSigReceiving = X(a.Derive(0).Neuter()), ExtPubKeyMultiSigChange = X(a.Derive(1).Neuter()),
+		ExtPubKeyMultiSigAccount = withAccounts ? Origin(masterA.GetPublicKey().GetHDFingerPrint(), a.Neuter()) : null,
+		Contact = new List<ContactItem>
+		{
+			new ContactItem { ContactUserName = "B", ExtPubKeyMultiSigReceiving = X(b.Derive(0).Neuter()), ExtPubKeyMultiSigChange = X(b.Derive(1).Neuter()),
+				ExtPubKeyMultiSigAccount = withAccounts ? Origin(masterB.GetPublicKey().GetHDFingerPrint(), b.Neuter()) : null },
+			new ContactItem { ContactUserName = "Jade", ExtPubKeyMultiSigReceiving = X(jadeAccount.Derive(0)), ExtPubKeyMultiSigChange = X(jadeAccount.Derive(1)),
+				ExtPubKeyMultiSigAccount = withAccounts ? Origin(master.GetPublicKey().GetHDFingerPrint(), jadeAccount) : null },
+		}
+	};
+	var jr = X(jadeAccount.Derive(0));
+	var jc = X(jadeAccount.Derive(1));
+	var gp = new GroupProcessor();
+	var dest = rpc.GetNewAddress().ToString();
+	string E(JsonElement r) => r.TryGetProperty("error", out var e) ? e.GetString() ?? "" : "";
+	bool S(JsonElement r) => r.GetProperty("success").GetBoolean();
+	string Fund()
+	{
+		var utxos = new List<object>();
+		foreach (var (seq, isChange, btc) in new[] { (0, false, 0.6m), (1, true, 0.4m) })
+		{
+			var addr = J(gp.CreateLegacyAddress(seq, isChange, "RegTest")).GetProperty("address").GetString()!;
+			var txid = rpc.SendToAddress(BitcoinAddress.Create(addr, net), Money.Coins(btc));
+			var tx = rpc.GetRawTransaction(txid);
+			var vout = tx.Outputs.FindIndex(o => o.ScriptPubKey == BitcoinAddress.Create(addr, net).ScriptPubKey);
+			utxos.Add(new { TxId = txid.ToString(), Vout = vout, AmountBtc = btc.ToString(System.Globalization.CultureInfo.InvariantCulture), Sequence = seq, IsChange = isChange, Address = addr });
+		}
+		rpc.Generate(1);
+		return JsonSerializer.Serialize(utxos);
+	}
+	void Broadcast(JsonElement r, string what)
+	{
+		var txid = rpc.SendRawTransaction(Transaction.Parse(r.GetProperty("txHex").GetString()!, net));
+		rpc.Generate(1);
+		Check(what, rpc.GetRawTransactionInfo(txid).Confirmations >= 1, $"{txid} vsize {r.GetProperty("vsize").GetInt32()} fee {r.GetProperty("feeBtc").GetDecimal()}");
+	}
+	foreach (var withAccounts in new[] { true, false })
+	{
+		var label = withAccounts ? "account keys" : "no account keys";
+		// software A signs the 3 levels, the Jade is the last signer and chooses +50 %
+		Check($"[{label}] FromSDT 2of3", gp.FromSDT(Group(2, withAccounts)));
+		var utxos = Fund();
+		var change = J(gp.CreateLegacyAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
+		var built = J(gp.BuildLegacySpend(utxos, dest, "0.7", change, "0.0001", "10,50", false, "RegTest"));
+		var s1 = J(gp.SignLegacySpend(built.GetProperty("bundle").GetString()!, a.Derive(0).ToString(net), a.Derive(1).ToString(net), -1, "RegTest"));
+		Check($"[{label}] software A signs the 3 levels", S(s1) && s1.GetProperty("signatures").GetInt32() == 1, E(s1));
+		var s2 = J(gp.SignLegacySpendWithJade(s1.GetProperty("bundle").GetString()!, Device, jr, jc, 50, "RegTest"));
+		Check($"[{label}] the Jade signs last, +50 %", S(s2) && s2.GetProperty("complete").GetBoolean(), E(s2));
+		if (S(s2))
+			Broadcast(s2, $"[{label}] 2of3 (A + Jade) accepted by the node and mined");
+
+		// the Jade starts (one sign_psbt per level), B is the last signer and chooses +10 %
+		gp.FromSDT(Group(2, withAccounts));
+		utxos = Fund();
+		built = J(gp.BuildLegacySpend(utxos, dest, "0.7", change, "0.0001", "10,50", false, "RegTest"));
+		var j1 = J(gp.SignLegacySpendWithJade(built.GetProperty("bundle").GetString()!, Device, jr, jc, -1, "RegTest"));
+		Check($"[{label}] the Jade starts: signs the 3 levels", S(j1) && j1.GetProperty("signatures").GetInt32() == 1, E(j1));
+		if (!S(j1))
+			continue;
+		var twice = J(gp.SignLegacySpendWithJade(j1.GetProperty("bundle").GetString()!, Device, jr, jc, -1, "RegTest"));
+		Check($"[{label}] the Jade can not sign twice", !S(twice), E(twice));
+		var b2 = J(gp.SignLegacySpend(j1.GetProperty("bundle").GetString()!, b.Derive(0).ToString(net), b.Derive(1).ToString(net), 10, "RegTest"));
+		Check($"[{label}] software B signs last, +10 %", S(b2) && b2.GetProperty("complete").GetBoolean(), E(b2));
+		if (S(b2))
+			Broadcast(b2, $"[{label}] 2of3 (Jade + B) accepted by the node and mined");
+	}
+	// 1 of 3: the Jade alone sends the whole balance
+	{
+		gp.FromSDT(Group(1, true));
+		var built = J(gp.BuildLegacySpend(Fund(), dest, "0", "", "0.0001", "", true, "RegTest"));
+		var s = J(gp.SignLegacySpendWithJade(built.GetProperty("bundle").GetString()!, Device, jr, jc, 0, "RegTest"));
+		Check("1of3: the Jade alone sends the whole balance", S(s) && s.GetProperty("complete").GetBoolean(), E(s));
+		if (S(s))
+			Broadcast(s, "1of3 (Jade) accepted by the node and mined");
+	}
+	// refused before anything is shown on the Jade
+	{
+		gp.FromSDT(Group(2, true));
+		var change = J(gp.CreateLegacyAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
+		var bundle = J(gp.BuildLegacySpend(Fund(), dest, "0.7", change, "0.0001", "", false, "RegTest")).GetProperty("bundle").GetString()!;
+		var other = new ExtKey().Derive(legacyPath).Neuter();
+		var notMine = J(gp.SignLegacySpendWithJade(bundle, Device, X(other.Derive(0)), X(other.Derive(1)), -1, "RegTest"));
+		Check("keys of another member: refused", !S(notMine), E(notMine));
+		var bOnJade = J(gp.SignLegacySpendWithJade(bundle, Device, X(b.Derive(0).Neuter()), X(b.Derive(1).Neuter()), -1, "RegTest"));
+		Check("the keys of B are not on this Jade: refused", !S(bOnJade) && E(bOnJade).Contains("This Jade does not hold"), E(bOnJade));
+		var rubyDevice = J(gp.SignLegacySpendWithJade(bundle, "tcp:127.0.0.1:30145", jr, jc, -1, "RegTest"));
+		Check("SignLegacySpendWithJade refuses a Ruby", !S(rubyDevice) && E(rubyDevice).Contains("is a Ruby"), E(rubyDevice));
+		RubyProcessor.Disconnect("tcp:127.0.0.1:30145");
+		J(proc.Logout(Device));
+		var locked = J(gp.SignLegacySpendWithJade(bundle, Device, jr, jc, -1, "RegTest"));
+		Check("a locked Jade: refused with 'open the wallet again'", !S(locked) && E(locked).Contains("open the wallet again"), E(locked));
+		var reopen = J(proc.Unlock(Device, "RegTest", "wallet", oracleKey, encryptedOracle));
+		encryptedOracle = reopen.TryGetProperty("encryptedOracle", out var eo) ? eo.GetString() ?? encryptedOracle : encryptedOracle;
+		Check("unlocked again", S(reopen) && reopen.GetProperty("unlocked").GetBoolean(), Short(reopen));
+	}
 }
 
 // ---- a Ruby is refused by the Jade EO

@@ -226,8 +226,24 @@ namespace DistricutedCryptographyLib
 		/// Declined on Ruby -> {"success": false, "error": "The payment was declined on Ruby"}.
 		/// </summary>
 		public static string SignSpendWithRuby(GroupSDT group, string bundleJson, string device,
-			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType)
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType) =>
+			SignSpendOnJadeRpc(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, false);
+
+		/// <summary>
+		/// Same as <see cref="SignSpendWithRuby"/> for a member whose keys live on an OFFICIAL (Blockstream-signed) Jade
+		/// (2026-11-26, docs/jade-wallet.md): the same RPC (register_multisig + sign_psbt), but the official firmware has no
+		/// "fee options", so each fee level is confirmed on its own screen. The Jade must be unlocked (the wallet is open).
+		/// Declined on the Jade -> {"success": false, "error": "The payment was declined on the Jade"}.
+		/// </summary>
+		public static string SignSpendWithJade(GroupSDT group, string bundleJson, string device,
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType) =>
+			SignSpendOnJadeRpc(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, true);
+
+		// Ruby and the official Jade speak the same RPC; only Ruby has sign_psbt "fee options" (one screen for every level)
+		private static string SignSpendOnJadeRpc(GroupSDT group, string bundleJson, string device,
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, bool official)
 		{
+			var deviceName = official ? "the Jade" : "Ruby";
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -238,12 +254,15 @@ namespace DistricutedCryptographyLib
 				var coin = net.ChainName == ChainName.Mainnet ? "0'" : "1'";
 				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/1'");
 				var accounts = MemberAccounts(group, sg, net);
-				var info = RubyProcessor.WithClient(device, c =>
+				Func<Func<RubyClient, SegWitMultiSigSpendInfo>, SegWitMultiSigSpendInfo> withClient = official
+					? action => JadeProcessor.WithJade(device, action)
+					: action => RubyProcessor.WithClient(device, action);
+				var info = withClient(c =>
 				{
 					var fingerprint = c.GetMasterFingerprint(net);
 					var account = ExtPubKey.Parse(c.GetXpub(net, accountPath), net);
 					if (account.Derive(0).GetPublicKey() != receiving.GetPublicKey() || account.Derive(1).GetPublicKey() != change.GetPublicKey())
-						throw new InvalidOperationException("This Ruby does not hold the keys of this group member");
+						throw new InvalidOperationException(official ? "This Jade does not hold the keys of this group member" : "This Ruby does not hold the keys of this group member");
 					// 2026-11-13: with the account key of every member the group is registered on Ruby (asked once on
 					// Ruby, then an identical registration answers at once) and every PSBT carries the keys of all the
 					// members: Ruby recognises the change as the group's own and does not show it, and the fee levels
@@ -266,7 +285,7 @@ namespace DistricutedCryptographyLib
 									AddGroupKeyPaths(sg, bundle, request, accounts!, fingerprint, accountPath, account);
 							// one screen for every fee level: only when Ruby can recognise the change (the other levels
 							// differ only in it); otherwise each level is confirmed on its own
-							if (registered && requests.Count > 1 && requests[0].Outputs.Count == 2)
+							if (!official && registered && requests.Count > 1 && requests[0].Outputs.Count == 2)
 								return c.SignPsbtFeeOptions(requests);
 							return requests.Select(r => c.SignPsbt(r)).ToList();
 						});
@@ -298,7 +317,11 @@ namespace DistricutedCryptographyLib
 			}
 			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
 			{
-				return Err("The payment was declined on Ruby");
+				return Err("The payment was declined on " + deviceName);
+			}
+			catch (RubyException e) when (official)
+			{
+				return Err(JadeProcessor.Friendly(e));
 			}
 			catch (Exception e) { return Err(e); }
 		}
