@@ -90,7 +90,36 @@ if (args.Length > 0 && args[0] == "checks")
 	if (!ErrOf(bigRes).Contains("at most 16")) return Fail("unexpected >16 error: " + ErrOf(bigRes));
 	Console.WriteLine("17-participant group rejected: " + ErrOf(bigRes) + "  ✓");
 
-	Console.WriteLine("PASS: offline checks (receiving/change + >16 guard)");
+	// 3) 2026-11-27: two members with the same m/48' keys (two wallets of one Trezor / Jade, or of the same words)
+	//    must be refused for addresses, descriptors and payments: one device must not give two signatures.
+	var shared = new ExtKey();
+	string Chain(ExtKey k, uint c) => k.Derive(c).Neuter().ToString(net0);
+	var dup = new GroupSDT { MinimumShares = 2, AmIGroupOwner = true, ExtPubKeyMultiSigReceiving = Chain(new ExtKey(), 0) };
+	dup.ExtPubKeyMultiSigChange = Chain(new ExtKey(), 1);
+	dup.Contact.Add(new ContactItem { ContactUserName = "trezor-bip84", ExtPubKeyMultiSigReceiving = Chain(shared, 0), ExtPubKeyMultiSigChange = Chain(shared, 1) });
+	dup.Contact.Add(new ContactItem { ContactUserName = "trezor-bip86", ExtPubKeyMultiSigReceiving = Chain(shared, 0), ExtPubKeyMultiSigChange = Chain(shared, 1) });
+	var dgp = new GroupProcessor(); dgp.FromSDT(dup);
+	foreach (var (what, res) in new[]
+	{
+		("receiving address", Call(dgp.CreateLegacyAddress(0, false, "regtest"))),
+		("change address", Call(dgp.CreateLegacyAddress(0, true, "regtest"))),
+		("descriptor", Call(dgp.GetLegacyDescriptor(false, "regtest"))),
+		("payment", Call(dgp.BuildLegacySpend("[]", "", "0.1", "", "0.0001", "", false, "regtest")))
+	})
+	{
+		if (Okk(res)) return Fail("same keys twice: the " + what + " should have been refused");
+		if (!ErrOf(res).Contains("same keys")) return Fail("same keys twice, " + what + ": unexpected error " + ErrOf(res));
+		Console.WriteLine("same keys twice, " + what + " refused  ✓");
+	}
+	Console.WriteLine("  " + ErrOf(Call(dgp.CreateLegacyAddress(0, false, "regtest"))));
+	// the same group with distinct keys is accepted
+	dup.Contact[1].ExtPubKeyMultiSigReceiving = Chain(new ExtKey(), 0);
+	dup.Contact[1].ExtPubKeyMultiSigChange = Chain(new ExtKey(), 1);
+	var okgp = new GroupProcessor(); okgp.FromSDT(dup);
+	if (!Okk(Call(okgp.CreateLegacyAddress(0, false, "regtest")))) return Fail("distinct keys refused");
+	Console.WriteLine("distinct keys accepted  ✓");
+
+	Console.WriteLine("PASS: offline checks (receiving/change + >16 guard + same keys twice)");
 	return 0;
 }
 

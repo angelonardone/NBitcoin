@@ -794,6 +794,37 @@ namespace DistricutedCryptographyLib
 			int k = group.MinimumShares;
 			if (k <= 0 || k > count)
 				throw new Exception($"Invalid MinimumShares ({k}) for {count} participants");
+
+			CheckDistinctParticipants(group);
+		}
+
+		// 2026-11-27: every participant must bring keys of its own. The m/48'/c'/0'/1' account does not depend on the
+		// wallet type, so the BIP44 / 49 / 84 / 86 wallets of one Trezor or Jade (or two wallets restored from the same
+		// words) have the SAME Legacy keys. Two of them in one group would let one device give two of the K signatures.
+		// Refused here, before any address, descriptor, payment or signature of the group is made.
+		private static void CheckDistinctParticipants(GroupSDT group)
+		{
+			var seen = new Dictionary<string, string>(StringComparer.Ordinal);
+			void Check(string? receiving, string? change, string name)
+			{
+				foreach (var xpub in new[] { receiving, change })
+				{
+					if (string.IsNullOrWhiteSpace(xpub))
+						continue;
+					var key = xpub!.Trim();
+					if (seen.TryGetValue(key, out var other))
+						throw new Exception($"{other} and {name} have the same keys in this group: they are wallets of the same device or of the same words, and one device can not sign twice. Each member must use its own device or words");
+					seen[key] = name;
+				}
+			}
+			Check(group.ExtPubKeyMultiSigReceiving, group.ExtPubKeyMultiSigChange, "The owner");
+			if (group.Contact != null)
+				foreach (var c in group.Contact)
+					if (c != null)
+					{
+						var name = (c.ContactUserName ?? "").Trim();
+						Check(c.ExtPubKeyMultiSigReceiving, c.ExtPubKeyMultiSigChange, name.Length > 0 ? name : "a member");
+					}
 		}
 
 		// Participants = owner + every contact, each contributing their chain-level extended public key
