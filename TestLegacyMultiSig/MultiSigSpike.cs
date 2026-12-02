@@ -143,10 +143,10 @@ static class MultiSigSpike
 
 		ExpectError("the owner cannot spend alone", gp.OwnerSpend(utxos, sendTo, "0.5", changeTo, "0.00002", false, owner.ReceivingXprv, owner.ChangeXprv, "regtest"), "no owner");
 
-		var build = J(gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "10,50,100", false, "regtest"));
+		var build = J(gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "50", false, "regtest"));
 		if (!Ok(build)) { Check("build", false, ErrOf(build)); return; }
 		var levels = build.GetProperty("levels");
-		Check("4 levels, fees 2000 / 2200 / 3000 / 4000 sats", FeeSats(levels, 0) == 2000 && FeeSats(levels, 10) == 2200 && FeeSats(levels, 50) == 3000 && FeeSats(levels, 100) == 4000);
+		Check("2 levels, fees 2000 / 3000 sats", levels.GetArrayLength() == 2 && FeeSats(levels, 0) == 2000 && FeeSats(levels, 50) == 3000);
 
 		var s1 = J(gp.SignSpend(S(build, "bundle"), owner.ReceivingXprv, owner.ChangeXprv, -1, "regtest"));
 		if (!Ok(s1)) { Check("the owner signs every level", false, ErrOf(s1)); return; }
@@ -239,7 +239,7 @@ static class MultiSigSpike
 		// 1) the owner first, two members after him, two coins, +50 %
 		var est = J(gp.EstimateVsize(coins, sendTo, changeTo, false, false, "regtest")).GetProperty("vsize").GetInt32();
 		var fee = (est * 20m / 100_000_000m).ToString("0.00000000", System.Globalization.CultureInfo.InvariantCulture);
-		var build = J(gp.BuildSpend(coins, sendTo, "1.2", changeTo, fee, "10,50", false, "regtest"));
+		var build = J(gp.BuildSpend(coins, sendTo, "1.2", changeTo, fee, "50", false, "regtest"));
 		var s1 = J(gp.SignSpend(S(build, "bundle"), owner.ReceivingXprv, owner.ChangeXprv, -1, "regtest"));
 		var s2 = J(gp.SignSpend(S(s1, "bundle"), m[3].ReceivingXprv, m[3].ChangeXprv, -1, "regtest"));
 		var s3 = J(gp.SignSpend(S(s2, "bundle"), m[1].ReceivingXprv, m[1].ChangeXprv, 50, "regtest"));
@@ -247,12 +247,13 @@ static class MultiSigSpike
 		rpc.SendRawTransaction(Transaction.Parse(S(s3, "txHex"), Net));
 		Check($"owner + member4 + member2 (last, +50 %), 2 coins: confirmed, vsize {s3.GetProperty("vsize").GetInt32()} (estimate {est})", InBlock(S(s3, "txId")));
 
-		// 2) every level signed by 3 members; +0 % is broadcast and then replaced by +100 %
+		// 2) the pre-signed bump (2026-12-01): the last of 3 members chooses the calculated fee (he signs both levels),
+		//    it is broadcast, then the +100 % level of the finished bundle replaces it
 		var b = J(gp.BuildSpend(coinsBump, sendTo, "0.1", changeTo, "0.00005", "100", false, "regtest"));
 		var b1 = J(gp.SignSpend(S(b, "bundle"), m[0].ReceivingXprv, m[0].ChangeXprv, -1, "regtest"));
 		var b2 = J(gp.SignSpend(S(b1, "bundle"), m[1].ReceivingXprv, m[1].ChangeXprv, -1, "regtest"));
-		var b3 = J(gp.SignSpend(S(b2, "bundle"), m[2].ReceivingXprv, m[2].ChangeXprv, -1, "regtest"));
-		var low = J(gp.FinalizeSpend(S(b3, "bundle"), 0, "regtest"));
+		var b3 = J(gp.SignSpend(S(b2, "bundle"), m[2].ReceivingXprv, m[2].ChangeXprv, 0, "regtest"));
+		var low = b3;
 		var high = J(gp.FinalizeSpend(S(b3, "bundle"), 100, "regtest"));
 		rpc.SendRawTransaction(Transaction.Parse(S(low, "txHex"), Net));
 		rpc.SendRawTransaction(Transaction.Parse(S(high, "txHex"), Net));

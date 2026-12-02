@@ -597,7 +597,8 @@ namespace DistricutedCryptographyLib
 				var index = bundle.Levels.FindIndex(l => l.Percent == finalPercent);
 				if (index < 0)
 					throw new ArgumentException($"This payment has no +{finalPercent} % fee option");
-				bundle.Levels = new List<SegWitMultiSigFeeLevel> { bundle.Levels[index] };
+				// the chosen level and the higher ones (pre-signed bumps, 2026-12-01)
+				bundle.Levels = SegWitMultiSigSpend.KeepFrom(bundle.Levels, index);
 			}
 
 			var requests = new List<PSBT>();
@@ -698,7 +699,7 @@ namespace DistricutedCryptographyLib
 					amountBtc = baseTx.Outputs[0].Value.ToDecimal(MoneyUnit.BTC),
 					totalInBtc = info.TotalIn.ToDecimal(MoneyUnit.BTC),
 					signedBy = info.SignedBy.Select(m => names[m]).ToList(),
-					levels = DescribeLevels(bundle, info)
+					levels = DescribeLevels(bundle, info, sg)
 				});
 			}
 			catch (Exception e) { return Err(e); }
@@ -732,18 +733,28 @@ namespace DistricutedCryptographyLib
 			return new SegWitMultiSigGroup(receiving, change, group.MinimumShares, net);
 		}
 
-		private static object[] DescribeLevels(SegWitMultiSigBundle bundle, SegWitMultiSigSpendInfo info)
+		// txId: the id of the signed transaction of the level, only when the bundle is complete (the scriptSig of a
+		// P2SH-P2WSH input is part of the id): the payment finished, its first level was sent and a higher one is a
+		// pre-signed bump that any member can send.
+		private static object[] DescribeLevels(SegWitMultiSigBundle bundle, SegWitMultiSigSpendInfo info, SegWitMultiSigGroup? sg = null)
 		{
 			var result = new List<object>();
 			for (int l = 0; l < bundle.Levels.Count; l++)
 			{
 				var tx = bundle.Levels[l].Psbt.GetGlobalTransaction();
+				var txId = "";
+				if (sg != null && info.Complete)
+				{
+					try { txId = SegWitMultiSigSpend.Finalize(sg, bundle, bundle.Levels[l].Percent).GetHash().ToString(); }
+					catch { txId = ""; }
+				}
 				result.Add(new
 				{
 					percent = bundle.Levels[l].Percent,
 					feeBtc = info.Fees[l].ToDecimal(MoneyUnit.BTC),
 					amountBtc = tx.Outputs[0].Value.ToDecimal(MoneyUnit.BTC),
-					changeBtc = tx.Outputs.Count == 2 ? tx.Outputs[1].Value.ToDecimal(MoneyUnit.BTC) : 0m
+					changeBtc = tx.Outputs.Count == 2 ? tx.Outputs[1].Value.ToDecimal(MoneyUnit.BTC) : 0m,
+					txId
 				});
 			}
 			return result.ToArray();

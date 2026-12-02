@@ -19,10 +19,12 @@ namespace DistricutedCryptographyLib
 	/// HD sequence of each address, so a spend can mix inputs of different addresses.
 	///
 	/// PRE-SIGNED FEE LEVELS. The member who starts a payment chooses the fee ("calculated") and up to
-	/// <see cref="MaxExtraFeeLevels"/> extra levels, each a percentage ABOVE it (10, 20 ... 100). One
-	/// transaction is built per level: same inputs and payment, a different fee. The first signer and
-	/// every following one sign ALL the levels. The LAST signer (the k-th) chooses one level, signs
-	/// only that transaction, and it is finalized.
+	/// <see cref="MaxExtraFeeLevels"/> extra level (2026-12-01: one), a percentage ABOVE it (10, 20 ... 100), and never
+	/// less than the calculated fee + <see cref="MinBumpSatPerVByte"/> per virtual byte, so it can replace the
+	/// calculated one (BIP125). One transaction is built per level: same inputs and payment, a different fee. The
+	/// first signer and every following one sign ALL the levels. The LAST signer (the k-th) chooses one level: he
+	/// signs it and every HIGHER level. The chosen one is finalized and sent; a higher one stays in the bundle, signed
+	/// by all, as a pre-signed bump that any member can finalize (<see cref="FinalizeSpend"/>) and send.
 	///
 	/// The levels travel together in a "bundle": a JSON string with one PSBT per level. GeneXus treats it
 	/// as an opaque text (it is stored where Legacy stores its PSBT).
@@ -46,8 +48,15 @@ namespace DistricutedCryptographyLib
 		// no owner: the owner of the group is one more signer (Multi Signature, Multi Signature 2)
 		internal static bool IsOwnerless(GroupSDT group) => group != null && (group.GroupType == MultiSignatureGroupType || group.GroupType == MultiSignature2GroupType);
 
-		/// <summary>How many fee levels the first signer may add to the calculated fee.</summary>
-		public const int MaxExtraFeeLevels = 3;
+		/// <summary>How many fee levels the first signer may add to the calculated fee (2026-12-01: one).</summary>
+		public const int MaxExtraFeeLevels = 1;
+
+		/// <summary>
+		/// A higher level pays at least the calculated fee + this many satoshis per virtual byte, so the nodes accept it
+		/// as a replacement of the calculated one (BIP125 rule 4: incremental relay fee, 1 sat/vB before Bitcoin Core
+		/// 29.1, 0.1 after).
+		/// </summary>
+		public const long MinBumpSatPerVByte = 1;
 
 		/// <summary>
 		/// How many combinations of members (scripts in the address) a group may have. The limit is not the
@@ -232,9 +241,11 @@ namespace DistricutedCryptographyLib
 
 				var levels = new List<int> { 0 };
 				levels.AddRange(ParsePercentages(percentages));
+				// the size of the signed transaction of the calculated fee: the floor of the higher levels
+				var vsize = EstimateSignedVsize(BuildTransaction(utxos, sendTo, amountBtc, changeAddr, baseFee, sendAll, net, "the fee"), multiSigs);
 				foreach (var percent in levels)
 				{
-					var fee = LevelFee(baseFee, percent);
+					var fee = LevelFee(baseFee, percent, vsize);
 					var tx = BuildTransaction(utxos, sendTo, amountBtc, changeAddr, fee, sendAll, net,
 						percent == 0 ? "the fee" : $"the +{percent} % fee option");
 					bundle.Levels.Add(new BundleLevel { Percent = percent, Psbt = CreatePsbt(tx, utxos, multiSigs, net).ToBase64() });
@@ -259,8 +270,9 @@ namespace DistricutedCryptographyLib
 		/// private side of the two extended public keys he gave to the group; the key of each input is
 		/// derived at the input's sequence.
 		/// <paramref name="finalPercent"/> &lt; 0: sign every level (first and intermediate signers).
-		/// <paramref name="finalPercent"/> &gt;= 0: LAST signer: sign only that level and finalize it;
-		/// the result carries <c>txHex</c> / <c>txId</c> and the bundle keeps only that level.
+		/// <paramref name="finalPercent"/> &gt;= 0: LAST signer: he chooses that level, signs it and every higher level,
+		/// and the chosen one is finalized: the result carries its <c>txHex</c> / <c>txId</c>; the bundle keeps the
+		/// chosen level and the higher ones (each complete: a pre-signed bump for <see cref="FinalizeSpend"/>).
 		/// </summary>
 		public static string SignSpend(GroupSDT group, string bundleJson, string receivingExtPrivKey,
 			string changeExtPrivKey, int finalPercent, string networkType)
@@ -301,9 +313,9 @@ namespace DistricutedCryptographyLib
 					var index = spend.Bundle.Levels.FindIndex(l => l.Percent == finalPercent);
 					if (index < 0)
 						return Err($"This payment has no +{finalPercent} % fee option");
-					// keep only the chosen level
-					spend.Bundle.Levels = new List<BundleLevel> { spend.Bundle.Levels[index] };
-					spend.Psbts = new List<PSBT> { spend.Psbts[index] };
+					// keep the chosen level and the higher ones (pre-signed bumps); the lower ones can never be completed
+					spend.Bundle.Levels = spend.Bundle.Levels.Skip(index).ToList();
+					spend.Psbts = spend.Psbts.Skip(index).ToList();
 				}
 
 				for (int l = 0; l < spend.Psbts.Count; l++)
@@ -639,8 +651,9 @@ namespace DistricutedCryptographyLib
 					var index = spend.Bundle.Levels.FindIndex(l => l.Percent == finalPercent);
 					if (index < 0)
 						return Err($"This payment has no +{finalPercent} % fee option");
-					spend.Bundle.Levels = new List<BundleLevel> { spend.Bundle.Levels[index] };
-					spend.Psbts = new List<PSBT> { spend.Psbts[index] };
+					// keep the chosen level and the higher ones (pre-signed bumps)
+					spend.Bundle.Levels = spend.Bundle.Levels.Skip(index).ToList();
+					spend.Psbts = spend.Psbts.Skip(index).ToList();
 				}
 
 				var accountPath = RubyAccountPath(net);
@@ -975,9 +988,25 @@ namespace DistricutedCryptographyLib
 				throw new Exception($"Invalid fee percentage {percent}: it must be 10, 20 ... 100");
 		}
 
-		// The calculated fee plus the percentage, rounded up to the satoshi.
-		private static Money LevelFee(Money baseFee, int percent) =>
-			Money.Satoshis((baseFee.Satoshi * (100 + percent) + 99) / 100);
+		// The calculated fee plus the percentage, rounded up to the satoshi, and for a higher level never less than the
+		// calculated fee + MinBumpSatPerVByte x vsize (the size of the signed transaction), so it can replace it.
+		private static Money LevelFee(Money baseFee, int percent, int vsize)
+		{
+			var byPercent = Money.Satoshis((baseFee.Satoshi * (100 + percent) + 99) / 100);
+			if (percent == 0)
+				return byPercent;
+			var floor = baseFee + Money.Satoshis(MinBumpSatPerVByte * Math.Max(vsize, 0));
+			return byPercent > floor ? byPercent : floor;
+		}
+
+		// The virtual size of tx once signed by the members: every input with the worst case of the script path
+		private static int EstimateSignedVsize(Transaction tx, List<DelegatedMultiSig> multiSigs)
+		{
+			var sized = tx.Clone();
+			for (int i = 0; i < sized.Inputs.Count && i < multiSigs.Count; i++)
+				sized.Inputs[i].WitScript = WorstCaseWitness(multiSigs[i]);
+			return sized.GetVirtualSize();
+		}
 
 		internal static Transaction BuildTransaction(List<UtxoDto> utxos, string sendTo, string amountBtc,
 			string changeAddr, Money fee, bool sendAll, Network net, string feeName)
@@ -1068,8 +1097,11 @@ namespace DistricutedCryptographyLib
 			var bundle = JsonSerializer.Deserialize<Bundle>(bundleJson.Trim(), JsonIn) ?? new Bundle();
 			if (bundle.Inputs.Count == 0 || bundle.Levels.Count == 0)
 				throw new Exception("The payment has no inputs or no fee levels");
-			if (bundle.Levels[0].Percent != 0)
-				throw new Exception("The first fee level must be the calculated fee");
+			// after the last signer chose, the bundle keeps the chosen level and the higher ones: a first level that is
+			// not the calculated fee is valid only when the bundle is complete (checked at the end)
+			bool chosenLevel = bundle.Levels[0].Percent != 0;
+			if (chosenLevel)
+				CheckPercent(bundle.Levels[0].Percent);
 			if (bundle.Levels.Count > 1 + MaxExtraFeeLevels)
 				throw new Exception($"At most {MaxExtraFeeLevels} extra fee options are allowed");
 			for (int l = 1; l < bundle.Levels.Count; l++)
@@ -1141,15 +1173,20 @@ namespace DistricutedCryptographyLib
 			if (anyChange && !sameAmount)
 				throw new Exception("The fee levels do not pay the same amount");
 
-			// the fees: never below the calculated one, never above the percentage
+			// the fees: never below the calculated one, never above the percentage (or the replacement floor)
 			var baseFee = Fee(spend, 0);
 			if (baseFee <= Money.Zero)
 				throw new Exception("The payment has no fee");
+			var vsize = EstimateSignedVsize(baseTx, spend.MultiSigs);
 			for (int l = 1; l < spend.Psbts.Count; l++)
 			{
 				var fee = Fee(spend, l);
-				var nominal = LevelFee(baseFee, bundle.Levels[l].Percent);
-				if (fee < baseFee || fee > nominal + Money.Satoshis(FeeToleranceSats))
+				if (fee <= baseFee)
+					throw new Exception($"The +{bundle.Levels[l].Percent} % fee option does not pay more than the calculated fee");
+				if (chosenLevel)
+					continue; // the calculated fee is no longer in the bundle: the percentages can not be checked
+				var nominal = LevelFee(baseFee, bundle.Levels[l].Percent, vsize);
+				if (fee > nominal + Money.Satoshis(FeeToleranceSats))
 					throw new Exception($"The +{bundle.Levels[l].Percent} % fee option does not pay the fee it says");
 			}
 
@@ -1166,6 +1203,8 @@ namespace DistricutedCryptographyLib
 						throw new Exception("The fee levels are not signed by the same members");
 				}
 			}
+			if (chosenLevel && spend.Signers.Count < spend.MultiSigs[0].RequiredSignatures)
+				throw new Exception("The first fee level must be the calculated fee");
 			return spend;
 		}
 
@@ -1196,7 +1235,10 @@ namespace DistricutedCryptographyLib
 					percent = spend.Bundle.Levels[l].Percent,
 					feeBtc = Fee(spend, l).ToDecimal(MoneyUnit.BTC),
 					amountBtc = tx.Outputs[0].Value.ToDecimal(MoneyUnit.BTC),
-					changeBtc = tx.Outputs.Count == 2 ? tx.Outputs[1].Value.ToDecimal(MoneyUnit.BTC) : 0m
+					changeBtc = tx.Outputs.Count == 2 ? tx.Outputs[1].Value.ToDecimal(MoneyUnit.BTC) : 0m,
+					// the id of the transaction of this level (Taproot: the witness is not part of it); in a finished
+					// payment the first level was sent and a higher one is a pre-signed bump any member can send
+					txId = tx.GetHash().ToString()
 				});
 			}
 			return result.ToArray();

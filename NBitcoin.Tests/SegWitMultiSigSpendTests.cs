@@ -82,8 +82,12 @@ namespace NBitcoin.Tests
 			Assert.Equal(Money.Satoshis(20000), SegWitMultiSigSpend.LevelFee(Money.Satoshis(10000), 100));
 			Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.CheckPercentages(new[] { 15 }));
 			Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.CheckPercentages(new[] { 10, 10 }));
-			Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.CheckPercentages(new[] { 10, 20, 30, 40 }));
-			Assert.Equal(new[] { 10, 50, 100 }, SegWitMultiSigSpend.CheckPercentages(new[] { 100, 10, 50 }));
+			Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.CheckPercentages(new[] { 10, 50 }));
+			Assert.Equal(new[] { 50 }, SegWitMultiSigSpend.CheckPercentages(new[] { 50 }));
+			// the replacement floor (2026-12-01): never less than the calculated fee + 1 sat/vB x the size
+			Assert.Equal(Money.Satoshis(11000), SegWitMultiSigSpend.LevelFee(Money.Satoshis(10000), 10, 300));  // 10 % (1000) > the floor (300)
+			Assert.Equal(Money.Satoshis(1300), SegWitMultiSigSpend.LevelFee(Money.Satoshis(1000), 10, 300));    // 1100 by percent < 1300 floor
+			Assert.Equal(Money.Satoshis(1000), SegWitMultiSigSpend.LevelFee(Money.Satoshis(1000), 0, 300));     // the calculated fee itself
 		}
 
 		[Fact]
@@ -92,10 +96,14 @@ namespace NBitcoin.Tests
 			var (group, _) = NewGroup(2, 3);
 			var dest = NewAddress();
 			var change = group.GetMultiSig(2, true).Address;
-			var bundle = SegWitMultiSigSpend.Build(group, FakeCoins(), dest, Money.Coins(0.7m), false, change, Money.Satoshis(10000), new[] { 50, 10 });
+			var bundle = SegWitMultiSigSpend.Build(group, FakeCoins(), dest, Money.Coins(0.7m), false, change, Money.Satoshis(10000), new[] { 50 });
 			var info = SegWitMultiSigSpend.Check(group, bundle);
-			Assert.Equal(new[] { 0, 10, 50 }, bundle.Levels.Select(l => l.Percent));
-			Assert.Equal(new[] { 10000L, 11000L, 15000L }, info.Fees.Select(f => f.Satoshi));
+			Assert.Equal(new[] { 0, 50 }, bundle.Levels.Select(l => l.Percent));
+			Assert.Equal(new[] { 10000L, 15000L }, info.Fees.Select(f => f.Satoshi));
+			// at a low fee the extra level is raised to the replacement floor: the calculated fee + 1 sat/vB x the size
+			var cheap = SegWitMultiSigSpend.Build(group, FakeCoins(), dest, Money.Coins(0.7m), false, change, Money.Satoshis(500), new[] { 10 });
+			var vsize = SegWitMultiSigSpend.EstimateVsize(group, cheap.Inputs, cheap.Levels[0].Psbt.GetGlobalTransaction());
+			Assert.Equal(500L + vsize, SegWitMultiSigSpend.Check(group, cheap).Fees[1].Satoshi);
 			Assert.Equal(Money.Coins(1.0m), info.TotalIn);
 			Assert.Equal(dest.ScriptPubKey, info.PaymentScript);
 			Assert.Equal(change.ScriptPubKey, info.ChangeScript);
@@ -122,7 +130,7 @@ namespace NBitcoin.Tests
 			var dest = NewAddress();
 			var change = group.GetMultiSig(2, true).Address;
 			SegWitMultiSigBundle Fresh(BitcoinAddress to = null, long fee = 10000, int[] percents = null) =>
-				SegWitMultiSigSpend.Build(group, coins, to ?? dest, Money.Coins(0.7m), false, change, Money.Satoshis(fee), percents ?? new[] { 10, 50 });
+				SegWitMultiSigSpend.Build(group, coins, to ?? dest, Money.Coins(0.7m), false, change, Money.Satoshis(fee), percents ?? new[] { 10 });
 
 			// a level that pays somebody else
 			var b = Fresh();
@@ -138,8 +146,8 @@ namespace NBitcoin.Tests
 			b = Fresh();
 			b.Levels.Reverse();
 			Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.Check(group, b));
-			b = Fresh(percents: new[] { 10, 20, 30 });
-			b.Levels.Add(new SegWitMultiSigFeeLevel { Percent = 40, Psbt = b.Levels[3].Psbt });
+			b = Fresh(percents: new[] { 10 });
+			b.Levels.Add(new SegWitMultiSigFeeLevel { Percent = 40, Psbt = b.Levels[1].Psbt });
 			Assert.Contains("At most", Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.Check(group, b)).Message);
 
 			// a coin of another group
@@ -153,19 +161,19 @@ namespace NBitcoin.Tests
 		{
 			var (group, members) = NewGroup(3, 4);
 			var change = group.GetMultiSig(2, true).Address;
-			var bundle = SegWitMultiSigSpend.Build(group, FakeCoins(), NewAddress(), Money.Coins(0.7m), false, change, Money.Satoshis(10000), new[] { 10, 50 });
+			var bundle = SegWitMultiSigSpend.Build(group, FakeCoins(), NewAddress(), Money.Coins(0.7m), false, change, Money.Satoshis(10000), new[] { 50 });
 			var stranger = new Member();
 
 			Assert.Contains("does not belong", Assert.Throws<ArgumentException>(() =>
 				SegWitMultiSigSpend.Sign(group, Transport(bundle), stranger.Receiving, stranger.Change, -1)).Message);
 			// the fee is chosen by the last signer only
 			Assert.Contains("chosen by the last signer", Assert.Throws<ArgumentException>(() =>
-				SegWitMultiSigSpend.Sign(group, Transport(bundle), members[0].Receiving, members[0].Change, 10)).Message);
+				SegWitMultiSigSpend.Sign(group, Transport(bundle), members[0].Receiving, members[0].Change, 50)).Message);
 
 			bundle = Transport(bundle);
 			var info = SegWitMultiSigSpend.Sign(group, bundle, members[0].Receiving, members[0].Change, -1);
 			Assert.Equal(new[] { 0 }, info.SignedBy);
-			Assert.Equal(3, bundle.Levels.Count);
+			Assert.Equal(2, bundle.Levels.Count);
 			Assert.Contains("already signed", Assert.Throws<ArgumentException>(() =>
 				SegWitMultiSigSpend.Sign(group, Transport(bundle), members[0].Receiving, members[0].Change, -1)).Message);
 			Assert.Contains("More signatures", Assert.Throws<ArgumentException>(() =>
@@ -173,7 +181,7 @@ namespace NBitcoin.Tests
 
 			// a bundle cut down to one "chosen" level before the last signature: nobody may sign it
 			var cut = Transport(bundle);
-			cut.Levels = new List<SegWitMultiSigFeeLevel> { cut.Levels[2] };
+			cut.Levels = new List<SegWitMultiSigFeeLevel> { cut.Levels[1] };
 			Assert.Contains("calculated fee", Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.Check(group, cut)).Message);
 
 			// one level signed by somebody else: the levels are no longer signed by the same members
@@ -181,22 +189,34 @@ namespace NBitcoin.Tests
 			for (int i = 0; i < forged.Inputs.Count; i++)
 			{
 				var input = forged.Inputs[i];
-				forged.Levels[2].Psbt.Inputs[i].Sign((input.IsChange ? members[1].Change : members[1].Receiving).Derive((uint)input.Sequence).PrivateKey);
+				forged.Levels[1].Psbt.Inputs[i].Sign((input.IsChange ? members[1].Change : members[1].Receiving).Derive((uint)input.Sequence).PrivateKey);
 			}
 			Assert.Contains("same members", Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.Check(group, forged)).Message);
 
 			bundle = Transport(bundle);
 			info = SegWitMultiSigSpend.Sign(group, bundle, members[2].Receiving, members[2].Change, -1);
 			Assert.True(info.NextIsLast);
-			bundle = Transport(bundle);
-			info = SegWitMultiSigSpend.Sign(group, bundle, members[3].Receiving, members[3].Change, 50);
+			// the last signer chooses the higher fee: he signs only it, the calculated one can never be completed
+			var high = Transport(bundle);
+			info = SegWitMultiSigSpend.Sign(group, high, members[3].Receiving, members[3].Change, 50);
 			Assert.True(info.Complete);
-			Assert.Single(bundle.Levels);
+			Assert.Single(high.Levels);
 			Assert.Equal(new[] { 0, 2, 3 }, info.SignedBy);
-			var tx = SegWitMultiSigSpend.Finalize(group, bundle, 50);
+			var tx = SegWitMultiSigSpend.Finalize(group, high, 50);
 			Assert.Equal(3, tx.Inputs.Count);
+			Assert.Throws<ArgumentException>(() => SegWitMultiSigSpend.Finalize(group, high, 0));
 			Assert.Contains("all the signatures", Assert.Throws<ArgumentException>(() =>
-				SegWitMultiSigSpend.Sign(group, Transport(bundle), members[1].Receiving, members[1].Change, -1)).Message);
+				SegWitMultiSigSpend.Sign(group, Transport(high), members[1].Receiving, members[1].Change, -1)).Message);
+
+			// the last signer chooses the calculated fee: he signs both, the higher one stays as a pre-signed bump
+			var low = Transport(bundle);
+			info = SegWitMultiSigSpend.Sign(group, low, members[3].Receiving, members[3].Change, 0);
+			Assert.True(info.Complete);
+			Assert.Equal(new[] { 0, 50 }, low.Levels.Select(l => l.Percent));
+			var sent = SegWitMultiSigSpend.Finalize(group, low, 0);
+			var bump = SegWitMultiSigSpend.Finalize(group, Transport(low), 50);
+			Assert.Equal(sent.Inputs.Select(i => i.PrevOut), bump.Inputs.Select(i => i.PrevOut));
+			Assert.True(info.Fees[1] > info.Fees[0]);
 		}
 
 		[Fact]
@@ -206,7 +226,7 @@ namespace NBitcoin.Tests
 			{
 				var (group, members) = NewGroup(k, n);
 				var bundle = SegWitMultiSigSpend.Build(group, FakeCoins(), NewAddress(), Money.Coins(0.7m), false,
-					group.GetMultiSig(2, true).Address, Money.Satoshis(20000), new[] { 10, 50, 100 });
+					group.GetMultiSig(2, true).Address, Money.Satoshis(20000), new[] { 100 });
 				var signers = members.OrderBy(_ => RandomUtils.GetInt32()).Take(k).ToList();
 				for (int s = 0; s < k; s++)
 				{
@@ -274,9 +294,10 @@ namespace NBitcoin.Tests
 					var dest = rpc.GetNewAddress();
 					var change = f.Group.GetMultiSig(2, true).Address;
 					var baseFee = Money.Satoshis(20000);
-					var bundle = SegWitMultiSigSpend.Build(f.Group, f.Coins, dest, Money.Coins(0.7m), false, change, baseFee, new[] { 10, 50, 100 });
+					var extra = chosen == 0 ? 50 : chosen;
+					var bundle = SegWitMultiSigSpend.Build(f.Group, f.Coins, dest, Money.Coins(0.7m), false, change, baseFee, new[] { extra });
 					bundle = SignAll(f, bundle, chosen);
-					Assert.Single(bundle.Levels);
+					Assert.Equal(chosen == 0 ? 2 : 1, bundle.Levels.Count);
 
 					var tx = SegWitMultiSigSpend.Finalize(f.Group, bundle, chosen);
 					rpc.SendRawTransaction(tx);
@@ -301,12 +322,13 @@ namespace NBitcoin.Tests
 					_output.WriteLine("2-of-3 sending everything: confirmed");
 				}
 
-				// replace-by-fee: with every level signed, a higher level replaces a lower one in the mempool
+				// replace-by-fee: the last signer chooses the calculated fee (he signs both levels), and the higher level,
+				// a pre-signed bump, replaces it in the mempool
 				{
 					var f = Fund(rpc, 2, 3);
 					var bundle = SegWitMultiSigSpend.Build(f.Group, f.Coins, rpc.GetNewAddress(), Money.Coins(0.7m), false,
 						f.Group.GetMultiSig(2, true).Address, Money.Satoshis(20000), new[] { 50 });
-					bundle = SignAll(f, bundle, -1);
+					bundle = SignAll(f, bundle, 0);
 					Assert.Equal(2, bundle.Levels.Count);
 					var low = SegWitMultiSigSpend.Finalize(f.Group, bundle, 0);
 					var high = SegWitMultiSigSpend.Finalize(f.Group, bundle, 50);
