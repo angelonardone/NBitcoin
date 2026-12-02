@@ -143,8 +143,11 @@ namespace NBitcoin
 	/// </summary>
 	public static class SegWitMultiSigSpend
 	{
-		/// <summary>At most this many fee options above the calculated fee (so at most 4 levels).</summary>
-		public const int MaxExtraFeeLevels = 3;
+		/// <summary>
+		/// At most this many fee options above the calculated fee (2026-12-01: one, so at most 2 levels). The last
+		/// signer who chooses the calculated fee signs the higher level too: it stays ready as a pre-signed bump.
+		/// </summary>
+		public const int MaxExtraFeeLevels = 1;
 
 		/// <summary>The inputs signal replace-by-fee (BIP125), so a higher level can replace a lower one.</summary>
 		public const uint InputSequence = 0xFFFFFFFD;
@@ -152,9 +155,52 @@ namespace NBitcoin
 		/// <summary>Rounding margin when checking the fee of a level.</summary>
 		public const long FeeToleranceSats = 1000;
 
+		/// <summary>
+		/// A higher level must pay at least the calculated fee + this many satoshis per virtual byte, so the nodes
+		/// accept it as a replacement of the calculated one (BIP125 rule 4, incremental relay fee: 1 sat/vB before
+		/// Bitcoin Core 29.1, 0.1 after).
+		/// </summary>
+		public const long MinBumpSatPerVByte = 1;
+
 		/// <summary>The calculated fee plus the percentage, rounded up to the satoshi.</summary>
 		public static Money LevelFee(Money baseFee, int percent) =>
 			Money.Satoshis((baseFee.Satoshi * (100 + percent) + 99) / 100);
+
+		/// <summary>
+		/// The fee of a higher level: the calculated fee plus the percentage, and never less than the calculated fee +
+		/// <see cref="MinBumpSatPerVByte"/> x <paramref name="vsize"/> (the size of the signed transaction, see
+		/// <see cref="EstimateVsize"/>), so it can replace the calculated one.
+		/// </summary>
+		public static Money LevelFee(Money baseFee, int percent, int vsize)
+		{
+			var byPercent = LevelFee(baseFee, percent);
+			if (percent == 0)
+				return byPercent;
+			var floor = baseFee + Money.Satoshis(MinBumpSatPerVByte * Math.Max(vsize, 0));
+			return byPercent > floor ? byPercent : floor;
+		}
+
+		/// <summary>
+		/// The virtual size of <paramref name="tx"/> once every input has its k signatures: the redeem script in the
+		/// scriptSig, and in the witness the dummy element, k signatures of the largest size (73 bytes) and the witness
+		/// script of its address.
+		/// </summary>
+		public static int EstimateVsize(SegWitMultiSigGroup group, IList<SegWitMultiSigBundleInput> inputs, Transaction tx)
+		{
+			if (group == null) throw new ArgumentNullException(nameof(group));
+			var sized = tx.Clone();
+			for (int i = 0; i < sized.Inputs.Count && i < inputs.Count; i++)
+			{
+				var ms = group.GetMultiSig(inputs[i].Sequence, inputs[i].IsChange);
+				sized.Inputs[i].ScriptSig = new Script(Op.GetPushOp(ms.P2WSH.ToBytes()));
+				var items = new List<byte[]> { new byte[0] };
+				for (int s = 0; s < group.RequiredSignatures; s++)
+					items.Add(new byte[73]);
+				items.Add(ms.MultisigScript.ToBytes());
+				sized.Inputs[i].WitScript = new WitScript(items.ToArray());
+			}
+			return sized.GetVirtualSize();
+		}
 
 		/// <summary>Checks a list of extra fee options (10, 20 ... 100, at most 3, no repeats) and sorts it.</summary>
 		public static List<int> CheckPercentages(IEnumerable<int> percents)
@@ -200,9 +246,12 @@ namespace NBitcoin
 
 			var levels = new List<int> { 0 };
 			levels.AddRange(CheckPercentages(extraPercents));
+			// the size of the signed transaction of the calculated fee: the floor of the higher levels
+			var vsize = EstimateVsize(group, bundle.Inputs,
+				BuildTransaction(group.Network, utxos, destination, amount, sendAll, change, baseFee, "the fee"));
 			foreach (var percent in levels)
 			{
-				var fee = LevelFee(baseFee, percent);
+				var fee = LevelFee(baseFee, percent, vsize);
 				var tx = BuildTransaction(group.Network, utxos, destination, amount, sendAll, change, fee,
 					percent == 0 ? "the fee" : $"the +{percent} % fee option");
 				var psbt = PSBT.FromTransaction(tx, group.Network);
@@ -267,13 +316,11 @@ namespace NBitcoin
 			if (group == null) throw new ArgumentNullException(nameof(group));
 			if (bundle == null || bundle.Inputs.Count == 0 || bundle.Levels.Count == 0)
 				throw new ArgumentException("The payment has no inputs or no fee levels");
-			// After the last signer chose, the bundle keeps only the chosen level (any percent): that is valid
-			// only when it is complete (checked at the end). Otherwise the first level is the calculated fee.
-			bool chosenLevel = bundle.Levels.Count == 1 && bundle.Levels[0].Percent != 0;
+			// After the last signer chose, the bundle keeps the chosen level and the higher ones (pre-signed bumps): a
+			// first level that is not the calculated fee is valid only when the bundle is complete (checked at the end).
+			bool chosenLevel = bundle.Levels[0].Percent != 0;
 			if (chosenLevel)
 				CheckPercent(bundle.Levels[0].Percent);
-			else if (bundle.Levels[0].Percent != 0)
-				throw new ArgumentException("The first fee level must be the calculated fee");
 			if (bundle.Levels.Count > 1 + MaxExtraFeeLevels)
 				throw new ArgumentException($"At most {MaxExtraFeeLevels} extra fee options are allowed");
 			for (int l = 1; l < bundle.Levels.Count; l++)
@@ -336,13 +383,18 @@ namespace NBitcoin
 			if (anyChange && !sameAmount)
 				throw new ArgumentException("The fee levels do not pay the same amount");
 
-			// the fees: never below the calculated one, never above the percentage
+			// the fees: never below the calculated one, never above the percentage (or the replacement floor)
 			if (info.Fees[0] <= Money.Zero)
 				throw new ArgumentException("The payment has no fee");
+			var vsize = EstimateVsize(group, bundle.Inputs, baseTx);
 			for (int l = 1; l < psbts.Count; l++)
 			{
-				var nominal = LevelFee(info.Fees[0], bundle.Levels[l].Percent);
-				if (info.Fees[l] < info.Fees[0] || info.Fees[l] > nominal + Money.Satoshis(FeeToleranceSats))
+				if (info.Fees[l] <= info.Fees[0])
+					throw new ArgumentException($"The +{bundle.Levels[l].Percent} % fee option does not pay more than the calculated fee");
+				if (chosenLevel)
+					continue; // the calculated fee is no longer in the bundle: the percentages can not be checked
+				var nominal = LevelFee(info.Fees[0], bundle.Levels[l].Percent, vsize);
+				if (info.Fees[l] > nominal + Money.Satoshis(FeeToleranceSats))
 					throw new ArgumentException($"The +{bundle.Levels[l].Percent} % fee option does not pay the fee it says");
 			}
 
@@ -378,8 +430,9 @@ namespace NBitcoin
 		/// One member signs. <paramref name="receivingKey"/> / <paramref name="changeKey"/> are the member's
 		/// chain-level extended private keys; the key of each input is derived at the input's sequence.
 		/// <paramref name="finalPercent"/> &lt; 0: sign every level (first and intermediate signers).
-		/// <paramref name="finalPercent"/> &gt;= 0: the LAST signer signs only that level; the bundle keeps only
-		/// that level, ready for <see cref="Finalize"/>.
+		/// <paramref name="finalPercent"/> &gt;= 0: the LAST signer chooses that level: he signs it and every HIGHER
+		/// level, and the bundle keeps them (the lower ones are dropped, so they can never be completed). The chosen one
+		/// is sent; a higher one stays ready for <see cref="Finalize"/> as a pre-signed bump (2026-12-01).
 		/// </summary>
 		public static SegWitMultiSigSpendInfo Sign(SegWitMultiSigGroup group, SegWitMultiSigBundle bundle,
 			ExtKey receivingKey, ExtKey changeKey, int finalPercent)
@@ -414,7 +467,7 @@ namespace NBitcoin
 				var index = bundle.Levels.FindIndex(l => l.Percent == finalPercent);
 				if (index < 0)
 					throw new ArgumentException($"This payment has no +{finalPercent} % fee option");
-				bundle.Levels = new List<SegWitMultiSigFeeLevel> { bundle.Levels[index] };
+				bundle.Levels = KeepFrom(bundle.Levels, index);
 			}
 
 			foreach (var level in bundle.Levels)
@@ -422,6 +475,10 @@ namespace NBitcoin
 					level.Psbt.Inputs[i].Sign(keys[i]);
 			return Check(group, bundle);
 		}
+
+		/// <summary>The levels from <paramref name="index"/> on (the chosen one and the higher ones, which are pre-signed bumps).</summary>
+		public static List<SegWitMultiSigFeeLevel> KeepFrom(List<SegWitMultiSigFeeLevel> levels, int index) =>
+			levels.Skip(index).ToList();
 
 		/// <summary>The raw transaction of one level of a bundle that has its k signatures, checked by the script interpreter.</summary>
 		public static Transaction Finalize(SegWitMultiSigGroup group, SegWitMultiSigBundle bundle, int percent)

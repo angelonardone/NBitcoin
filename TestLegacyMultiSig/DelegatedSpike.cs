@@ -230,7 +230,7 @@ static class DelegatedSpike
 
 	static void TwoOfThree()
 	{
-		Console.WriteLine("\n== B) 2-of-3, two coins on different addresses, fee levels +10 / +50 / +100 % ==");
+		Console.WriteLine("\n== B) 2-of-3, two coins on different addresses, one extra fee level (2026-12-01) ==");
 		var (gp, owner, m) = MakeGroup(2, 3);
 		var utxos = Utxos(gp, (0, false, "1.0", 0), (1, true, "0.5", 1));
 		var sendTo = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net).ToString();
@@ -241,14 +241,19 @@ static class DelegatedSpike
 		Console.WriteLine($"  estimated vsize: members {estMembers}, owner {estOwner}");
 
 		ExpectError("percentage 15 refused", gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "15", false, "regtest"), "Invalid fee percentage");
-		ExpectError("4 percentages refused", gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "10,20,30,40", false, "regtest"), "At most 3");
+		ExpectError("2 percentages refused (one extra level)", gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "10,50", false, "regtest"), "At most 1");
 		ExpectError("repeated percentage refused", gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "10,10", false, "regtest"), "repeated");
 		ExpectError("not enough balance refused", gp.BuildSpend(utxos, sendTo, "1.6", changeTo, "0.00002", "", false, "regtest"), "Not enough balance");
 
-		var build = J(gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "100,10,50", false, "regtest"));
+		// the floor: +10 % of 2000 sats (200) is less than 1 sat/vB x the size, so the extra level pays 2000 + vsize
+		var low = J(gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "10", false, "regtest"));
+		Check($"+10 % at a low fee is raised to the replacement floor: 2000 + {estMembers} sats",
+			Ok(low) && FeeSats(low.GetProperty("levels"), 10) == 2000 + estMembers, Ok(low) ? $"{FeeSats(low.GetProperty("levels"), 10)}" : ErrOf(low));
+
+		var build = J(gp.BuildSpend(utxos, sendTo, "1.2", changeTo, "0.00002", "50", false, "regtest"));
 		if (!Ok(build)) { Check("build", false, ErrOf(build)); return; }
 		var levels = build.GetProperty("levels");
-		Check("4 levels, fees 2000 / 2200 / 3000 / 4000 sats", levels.GetArrayLength() == 4 && FeeSats(levels, 0) == 2000 && FeeSats(levels, 10) == 2200 && FeeSats(levels, 50) == 3000 && FeeSats(levels, 100) == 4000,
+		Check("2 levels, fees 2000 / 3000 sats (+50 % is above the floor)", levels.GetArrayLength() == 2 && FeeSats(levels, 0) == 2000 && FeeSats(levels, 50) == 3000,
 			string.Join(" / ", levels.EnumerateArray().Select(l => $"+{l.GetProperty("percent")}%={l.GetProperty("feeBtc")}")));
 		var bundle0 = S(build, "bundle");
 
@@ -277,25 +282,36 @@ static class DelegatedSpike
 		ExpectError("finalize with 1 of 2 refused", gp.FinalizeSpend(bundle1, 0, "regtest"), "More signatures");
 		ExpectError("last signer: unknown level refused", gp.SignSpend(bundle1, m[2].ReceivingXprv, m[2].ChangeXprv, 30, "regtest"), "no +30");
 
-		// LAST signer chooses +50 %: signs only that transaction
+		// LAST signer chooses the HIGHER fee now: he signs only it, the calculated one can never be completed
 		var s2 = J(gp.SignSpend(bundle1, m[2].ReceivingXprv, m[2].ChangeXprv, 50, "regtest"));
 		if (!Ok(s2)) { Check("member3 (last) signs +50 % and finalizes", false, ErrOf(s2)); return; }
 		var tx = Transaction.Parse(S(s2, "txHex"), Net);
 		var paid = tx.Outputs.Single(o => o.ScriptPubKey == BitcoinAddress.Create(sendTo, Net).ScriptPubKey).Value;
 		var back = tx.Outputs.Single(o => o.ScriptPubKey == BitcoinAddress.Create(changeTo, Net).ScriptPubKey).Value;
-		Check("member3 (last) signs +50 % and finalizes: pays 1.2, fee 3000 sats", paid == Money.Coins(1.2m) && Money.Coins(1.5m) - paid - back == Money.Satoshis(3000) && s2.GetProperty("feeBtc").GetDecimal() == 0.00003m);
-		Check("final bundle keeps only the chosen level", JsonDocument.Parse(S(s2, "bundle")).RootElement.GetProperty("Levels").GetArrayLength() == 1);
+		Check("member3 (last) chooses +50 %: pays 1.2, fee 3000 sats", paid == Money.Coins(1.2m) && Money.Coins(1.5m) - paid - back == Money.Satoshis(3000) && s2.GetProperty("feeBtc").GetDecimal() == 0.00003m);
+		Check("chosen +50 %: the final bundle keeps only that level", JsonDocument.Parse(S(s2, "bundle")).RootElement.GetProperty("Levels").GetArrayLength() == 1);
+		ExpectError("chosen +50 %: the calculated fee can not be finalized", gp.FinalizeSpend(S(s2, "bundle"), 0, "regtest"), "no +0");
+		var dHigh = J(gp.DescribeSpend(S(s2, "bundle"), "", "", "regtest"));
+		Check("chosen +50 %: the finished bundle is described (complete, 1 level, the id sent)", Ok(dHigh) && dHigh.GetProperty("complete").GetBoolean() &&
+			dHigh.GetProperty("levels").GetArrayLength() == 1 && dHigh.GetProperty("levels")[0].GetProperty("txId").GetString() == tx.GetHash().ToString(), Ok(dHigh) ? "" : ErrOf(dHigh));
 		Check($"real vsize {tx.GetVirtualSize()} <= estimate {estMembers}", tx.GetVirtualSize() <= estMembers);
 
-		// the other way: the 2nd signer signs every level, then any level can be finalized
-		var s2all = J(gp.SignSpend(bundle1, m[1].ReceivingXprv, m[1].ChangeXprv, -1, "regtest"));
-		Check("member2 signs every level: complete", Ok(s2all) && s2all.GetProperty("complete").GetBoolean());
-		foreach (var (percent, sats) in new[] { (0, 2000L), (10, 2200L), (50, 3000L), (100, 4000L) })
-		{
-			var f = J(gp.FinalizeSpend(S(s2all, "bundle"), percent, "regtest"));
-			Check($"finalize +{percent} % -> valid transaction, fee {sats} sats", Ok(f) && (long)(f.GetProperty("feeBtc").GetDecimal() * 100_000_000m) == sats, Ok(f) ? "" : ErrOf(f));
-		}
-		ExpectError("a 3rd signature refused", gp.SignSpend(S(s2all, "bundle"), m[2].ReceivingXprv, m[2].ChangeXprv, -1, "regtest"), "already has all");
+		// LAST signer chooses the CALCULATED fee: he signs both, the calculated one is sent and +50 % stays ready
+		var s2low = J(gp.SignSpend(bundle1, m[2].ReceivingXprv, m[2].ChangeXprv, 0, "regtest"));
+		if (!Ok(s2low)) { Check("member3 (last) chooses the calculated fee", false, ErrOf(s2low)); return; }
+		var lowTx = Transaction.Parse(S(s2low, "txHex"), Net);
+		Check("chosen calculated fee: the transaction sent pays 2000 sats", s2low.GetProperty("feeBtc").GetDecimal() == 0.00002m && lowTx.Outputs.Count == 2);
+		var finished = S(s2low, "bundle");
+		Check("chosen calculated fee: the final bundle keeps both levels", JsonDocument.Parse(finished).RootElement.GetProperty("Levels").GetArrayLength() == 2);
+		var bump = J(gp.FinalizeSpend(finished, 50, "regtest"));
+		Check("the pre-signed bump (+50 %) finalizes from the finished bundle: fee 3000 sats, the same coins",
+			Ok(bump) && bump.GetProperty("feeBtc").GetDecimal() == 0.00003m &&
+			Transaction.Parse(S(bump, "txHex"), Net).Inputs.Select(i => i.PrevOut).SequenceEqual(lowTx.Inputs.Select(i => i.PrevOut)), Ok(bump) ? "" : ErrOf(bump));
+		var dLow = J(gp.DescribeSpend(finished, m[1].ReceivingXpub, m[1].ChangeXpub, "regtest"));
+		Check("the finished bundle tells the id of each level (sent, and the bump)", Ok(dLow) && dLow.GetProperty("complete").GetBoolean() &&
+			dLow.GetProperty("levels")[0].GetProperty("txId").GetString() == lowTx.GetHash().ToString() &&
+			dLow.GetProperty("levels")[1].GetProperty("txId").GetString() == S(bump, "txId"), Ok(dLow) ? "" : ErrOf(dLow));
+		ExpectError("a 3rd signature on the finished bundle refused", gp.SignSpend(finished, m[1].ReceivingXprv, m[1].ChangeXprv, -1, "regtest"), "already has all");
 	}
 
 	// A signer must refuse a bundle whose levels are not the same payment.
@@ -309,7 +325,7 @@ static class DelegatedSpike
 		var changeTo = S(J(gp.CreateAddress(0, true, "regtest")), "address");
 
 		string Build(string utx, string to, string amount, string change, string fee) =>
-			S(J(gp.BuildSpend(utx, to, amount, change, fee, "10,20", false, "regtest")), "bundle");
+			S(J(gp.BuildSpend(utx, to, amount, change, fee, "20", false, "regtest")), "bundle");
 		string Splice(string good, string evil, int level)
 		{
 			var a = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(good)!;
@@ -322,9 +338,9 @@ static class DelegatedSpike
 
 		var good = Build(utxos, sendTo, "0.4", changeTo, "0.00002");
 		Check("untouched bundle signs", Ok(J(Sign(good))));
-		ExpectError("a level paying another address", Sign(Splice(good, Build(utxos, thief, "0.4", changeTo, "0.00002"), 2)), "same address");
+		ExpectError("a level paying another address", Sign(Splice(good, Build(utxos, thief, "0.4", changeTo, "0.00002"), 1)), "same address");
 		ExpectError("a level paying another amount", Sign(Splice(good, Build(utxos, sendTo, "0.9", changeTo, "0.00002"), 1)), "same amount");
-		ExpectError("a level sending the change elsewhere", Sign(Splice(good, Build(utxos, sendTo, "0.4", thief, "0.00002"), 2)), "change to the same address");
+		ExpectError("a level sending the change elsewhere", Sign(Splice(good, Build(utxos, sendTo, "0.4", thief, "0.00002"), 1)), "change to the same address");
 		ExpectError("a level burning a huge fee", Sign(Splice(good, Build(utxos, sendTo, "0.4", changeTo, "0.01"), 1)), "does not pay the fee it says");
 		ExpectError("a level spending another coin", Sign(Splice(good, Build(Utxos(gp, (0, false, "1.0", 7)), sendTo, "0.4", changeTo, "0.00002"), 1)), "same coins");
 
@@ -344,7 +360,7 @@ static class DelegatedSpike
 		var (gp, _, m) = MakeGroup(2, 3);
 		var utxos = Utxos(gp, (3, false, "0.7", 0), (4, false, "0.3", 1));
 		var sendTo = new Key().PubKey.GetAddress(ScriptPubKeyType.TaprootBIP86, Net).ToString();
-		var build = J(gp.BuildSpend(utxos, sendTo, "0", "", "0.00001", "20,40", true, "regtest"));
+		var build = J(gp.BuildSpend(utxos, sendTo, "0", "", "0.00001", "40", true, "regtest"));
 		if (!Ok(build)) { Check("build", false, ErrOf(build)); return; }
 		var s1 = J(gp.SignSpend(S(build, "bundle"), m[1].ReceivingXprv, m[1].ChangeXprv, -1, "regtest"));
 		var s2 = J(gp.SignSpend(S(s1, "bundle"), m[0].ReceivingXprv, m[0].ChangeXprv, 40, "regtest"));
@@ -410,7 +426,7 @@ static class DelegatedSpike
 	// How heavy the worst case is: the first signer signs every combination he is part of, on every level.
 	static void Sizes(int k, int n)
 	{
-		Console.WriteLine($"\n== H) {k}-of-{n}, 1 coin, 4 levels: time and size ==");
+		Console.WriteLine($"\n== H) {k}-of-{n}, 1 coin, 2 levels: time and size ==");
 		var sw = Stopwatch.StartNew();
 		var (gp, _, m) = MakeGroup(k, n);
 		var address = J(gp.CreateAddress(0, false, "regtest"));
@@ -419,7 +435,7 @@ static class DelegatedSpike
 		var sendTo = new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net).ToString();
 		var changeTo = S(J(gp.CreateAddress(0, true, "regtest")), "address");
 		sw.Restart();
-		var build = J(gp.BuildSpend(utxos, sendTo, "0.5", changeTo, "0.0001", "10,50,100", false, "regtest"));
+		var build = J(gp.BuildSpend(utxos, sendTo, "0.5", changeTo, "0.0001", "100", false, "regtest"));
 		if (!Ok(build)) { Check("build", false, ErrOf(build)); return; }
 		var bundle = S(build, "bundle");
 		Console.WriteLine($"  build: {sw.ElapsedMilliseconds} ms");
@@ -507,7 +523,7 @@ static class DelegatedSpike
 		var est = J(gp.EstimateVsize(coinsMembers, sendTo, changeTo, false, false, "regtest")).GetProperty("vsize").GetInt32();
 		var feeRate = 20m; // sat/vB
 		var fee = (est * feeRate / 100_000_000m).ToString("0.00000000", System.Globalization.CultureInfo.InvariantCulture);
-		var build = J(gp.BuildSpend(coinsMembers, sendTo, "1.2", changeTo, fee, "10,50,100", false, "regtest"));
+		var build = J(gp.BuildSpend(coinsMembers, sendTo, "1.2", changeTo, fee, "50", false, "regtest"));
 		var s1 = J(gp.SignSpend(S(build, "bundle"), m[0].ReceivingXprv, m[0].ChangeXprv, -1, "regtest"));
 		var s2 = J(gp.SignSpend(S(s1, "bundle"), m[2].ReceivingXprv, m[2].ChangeXprv, 50, "regtest"));
 		if (!Ok(s2)) { Check("members spend", false, ErrOf(s2)); return 1; }
@@ -522,18 +538,42 @@ static class DelegatedSpike
 		rpc.Generate(1);
 		Check($"owner (key path), 2 coins: confirmed, vsize {o.GetProperty("vsize").GetInt32()}", Confirmed(S(o, "txId")));
 
-		// 3) every level signed by both members; +0 % is broadcast and then replaced by +100 %
+		// 3) the pre-signed bump (2026-12-01): the last signer chooses the calculated fee (he signs both levels), it is
+		//    broadcast, and later ANY member finalizes the +100 % level from the finished bundle: it replaces it
 		var b = J(gp.BuildSpend(coinsBump, sendTo, "0.1", changeTo, "0.00005", "100", false, "regtest"));
 		var b1 = J(gp.SignSpend(S(b, "bundle"), m[1].ReceivingXprv, m[1].ChangeXprv, -1, "regtest"));
-		var b2 = J(gp.SignSpend(S(b1, "bundle"), m[0].ReceivingXprv, m[0].ChangeXprv, -1, "regtest"));
-		var low = J(gp.FinalizeSpend(S(b2, "bundle"), 0, "regtest"));
+		var b2 = J(gp.SignSpend(S(b1, "bundle"), m[0].ReceivingXprv, m[0].ChangeXprv, 0, "regtest"));
+		if (!Ok(b2)) { Check("last signer chooses the calculated fee", false, ErrOf(b2)); return 1; }
+		rpc.SendRawTransaction(Transaction.Parse(S(b2, "txHex"), Net));
 		var high = J(gp.FinalizeSpend(S(b2, "bundle"), 100, "regtest"));
-		rpc.SendRawTransaction(Transaction.Parse(S(low, "txHex"), Net));
 		rpc.SendRawTransaction(Transaction.Parse(S(high, "txHex"), Net));
 		var mempool = rpc.GetRawMempool().Select(x => x.ToString()).ToList();
-		Check("replace-by-fee: +100 % replaced +0 % in the mempool", mempool.Contains(S(high, "txId")) && !mempool.Contains(S(low, "txId")));
+		Check("pre-signed bump: +100 % replaced the calculated fee in the mempool", mempool.Contains(S(high, "txId")) && !mempool.Contains(S(b2, "txId")));
 		rpc.Generate(1);
 		Check("the +100 % transaction confirmed", Confirmed(S(high, "txId")));
+
+		// 4) the floor at 1 sat/vB: +10 % alone would add 0.1 sat/vB, below the node's incremental relay fee (1 sat/vB,
+		//    Bitcoin Core 25), and the replacement would be refused; the library raises it to + 1 sat/vB x the size
+		var coinsFloor = JsonSerializer.Serialize(new[] { Fund(6, false, 0.3m) });
+		rpc.Generate(1);
+		var estFloor = J(gp.EstimateVsize(coinsFloor, sendTo, changeTo, false, false, "regtest")).GetProperty("vsize").GetInt32();
+		var feeFloor = (estFloor * 1m / 100_000_000m).ToString("0.00000000", System.Globalization.CultureInfo.InvariantCulture);
+		var f0 = J(gp.BuildSpend(coinsFloor, sendTo, "0.1", changeTo, feeFloor, "10", false, "regtest"));
+		var f1 = J(gp.SignSpend(S(f0, "bundle"), m[2].ReceivingXprv, m[2].ChangeXprv, -1, "regtest"));
+		var f2 = J(gp.SignSpend(S(f1, "bundle"), m[1].ReceivingXprv, m[1].ChangeXprv, 0, "regtest"));
+		if (!Ok(f2)) { Check("floor: last signer", false, ErrOf(f2)); return 1; }
+		rpc.SendRawTransaction(Transaction.Parse(S(f2, "txHex"), Net));
+		var fHigh = J(gp.FinalizeSpend(S(f2, "bundle"), 10, "regtest"));
+		try
+		{
+			rpc.SendRawTransaction(Transaction.Parse(S(fHigh, "txHex"), Net));
+			var mp = rpc.GetRawMempool().Select(x => x.ToString()).ToList();
+			Check($"floor: the +10 % level of a 1 sat/vB payment ({estFloor} vB, fee {fHigh.GetProperty("feeBtc").GetDecimal()}) replaced it",
+				mp.Contains(S(fHigh, "txId")) && !mp.Contains(S(f2, "txId")));
+		}
+		catch (Exception e) { Check("floor: the +10 % replacement accepted by the node", false, e.Message); }
+		rpc.Generate(1);
+		Check("floor: the replacement confirmed", Confirmed(S(fHigh, "txId")));
 
 		Console.WriteLine(_failures == 0 ? "\nPASS" : $"\n{_failures} CHECK(S) FAILED");
 		return _failures == 0 ? 0 : 1;
