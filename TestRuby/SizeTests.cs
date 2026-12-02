@@ -6,7 +6,8 @@ using NBitcoin;
 
 // 2026-12-01: the largest payment Ruby can sign. Ruby on the M5Stack Basic (no PSRAM) refuses any message over
 // 17 408 bytes (MAX_INPUT_MSG_SIZE, main/process.h) and sign_psbt carries the whole PSBT - and the other fee levels -
-// in one message. For each group type and shape: the most coins that sign with 1 fee level and with 4, the largest
+// in one message. For each group type and shape: the most coins that sign with 1 fee level and with 2 (2026-12-02:
+// the calculated fee + at most one higher; the last signer who keeps the calculated fee signs both), the largest
 // message at that point and with one coin more, and the error the app gets (DC-docs docs/ruby-message-size.md).
 // The coins are not on the chain: Ruby does not read the chain, it signs what the PSBT says, so no RegTest node.
 // Needs the CI emulator WITHOUT PSRAM (ruby-qemu-ci-m5, --m5basic): the app emulator (ruby-qemu-m5, --psram) takes
@@ -239,6 +240,10 @@ internal static class SizeTests
 	private static void Clean()
 	{
 		Recover();
+		// TESTRUBY_SIZES_NOCLEAN=1: keep the wallet already loaded (an emulator with a screen asks to confirm every
+		// debug_set_mnemonic: load the test words once by hand; used for the docs pictures)
+		if (Environment.GetEnvironmentVariable("TESTRUBY_SIZES_NOCLEAN") == "1")
+			return;
 		Client().DebugCleanReset();
 		Client().DebugSetMnemonic(_mnemonic, Passphrase);
 	}
@@ -532,7 +537,8 @@ internal static class SizeTests
 			.Select(i => (object)new { TxId = FakeTxId(), Vout = 0, AmountBtc = "0.01", Sequence = i, IsChange = false, Address = address(i) })
 			.ToList();
 		string Amount(int n) => Btc(n * 0.01m - 0.005m);
-		string Percents(int levels) => levels switch { 1 => "", 2 => "10", 3 => "10,50", _ => "10,20,50" };
+		// TESTRUBY_SIZES_PERCENT: the higher fee of the 2-level runs (default +10 %; the docs pictures use +50)
+		string Percents(int levels) => levels switch { 1 => "", 2 => Environment.GetEnvironmentVariable("TESTRUBY_SIZES_PERCENT") ?? "10", 3 => "10,50", _ => "10,20,50" };
 		Func<int, string> Cached(Func<int, string> make)
 		{
 			var cache = new Dictionary<int, string>();
@@ -563,7 +569,8 @@ internal static class SizeTests
 						return (false, $"build used {InputsOf(bundle)} coins of {coins}");
 					if (rubyLast)
 					{
-						// the other k-1 signers (software) first, every level; Ruby signs last the calculated fee
+						// the other k-1 signers (software) first, every level; Ruby signs last, keeping the calculated fee: with 2 levels
+						// it signs both (the higher one stays as a pre-signed bump)
 						for (int i = 1; i < k; i++)
 						{
 							var s = J(dp.SignSpend(bundle, others[i].Derive(2).ToString(Net), others[i].Derive(3).ToString(Net), -1, "RegTest"));
@@ -580,25 +587,33 @@ internal static class SizeTests
 
 		if (Want("delegated"))
 		{
+			// 2026-12-02 (roadmap 13.1): at most ONE higher fee, so 1 or 2 levels (the 4-level runs are gone)
 			var shapes = Psram
-				? new[] { (3, 2, 512, 128), (4, 2, 256, 64), (5, 3, 128, 32), (6, 3, 64, 16), (7, 4, 32, 8), (8, 4, 16, 4), (9, 5, 8, 2), (10, 5, 4, 1), (15, 2, 64, 16) }
-				: new[] { (3, 2, 30, 7), (4, 2, 20, 4), (5, 3, 8, 2), (6, 3, 4, 1), (7, 4, 2, 1), (8, 4, 1, 1), (15, 2, 3, 1) };
+				? new[] { (3, 2, 256, 128), (4, 2, 256, 128), (5, 3, 128, 64), (6, 3, 64, 32), (7, 4, 32, 16), (8, 4, 16, 8), (9, 5, 8, 4), (10, 5, 4, 2), (15, 2, 64, 32) }
+				: new[] { (3, 2, 30, 16), (4, 2, 20, 10), (5, 3, 8, 4), (6, 3, 4, 2), (7, 4, 2, 1), (8, 4, 1, 1), (15, 2, 3, 1) };
 			var capM = Psram ? 4000 : 80;
-			foreach (var (n, k, s1, s4) in shapes)
+			foreach (var (n, k, s1, s2) in shapes)
 			{
 				Member(false, n, k, 1, false, s1, capM);
-				Member(false, n, k, 4, false, s4, capM);
+				Member(false, n, k, 2, false, s2, capM);
 			}
-			Member(false, 3, 2, 1, true, Psram ? 512 : 30, capM);
-			Member(false, 5, 3, 1, true, Psram ? 128 : 8, capM);
+			// the last signer: 1 level (no higher fee, or he pays the higher one now) and 2 (he keeps the normal fee and
+			// signs both: the higher one stays as a pre-signed bump)
+			foreach (var (n, k, s1, s2) in Psram ? new[] { (3, 2, 256, 128), (5, 3, 128, 64) } : new[] { (3, 2, 30, 16), (5, 3, 8, 4) })
+			{
+				Member(false, n, k, 1, true, s1, capM);
+				Member(false, n, k, 2, true, s2, capM);
+			}
 		}
 		if (Want("multisig"))
 		{
 			var capM = Psram ? 4000 : 80;
-			foreach (var (n, k, s1, s4) in Psram ? new[] { (3, 2, 512, 128), (5, 3, 128, 32), (8, 4, 16, 4) } : new[] { (3, 2, 30, 7), (5, 3, 8, 2), (8, 4, 1, 1) })
+			foreach (var (n, k, s1, s2) in Psram ? new[] { (3, 2, 256, 128), (5, 3, 128, 64), (8, 4, 16, 8) } : new[] { (3, 2, 30, 16), (5, 3, 8, 4), (8, 4, 1, 1) })
 			{
 				Member(true, n, k, 1, false, s1, capM);
-				Member(true, n, k, 4, false, s4, capM);
+				Member(true, n, k, 2, false, s2, capM);
+				Member(true, n, k, 1, true, s1, capM);
+				Member(true, n, k, 2, true, s2, capM);
 			}
 		}
 		if (Want("owner"))
@@ -748,8 +763,9 @@ internal static class SizeTests
 			{
 				var capL = Psram ? 8000 : 200;
 				Legacy(n, k, 1, false, Psram ? 256 : 16, capL);
-				Legacy(n, k, 4, false, Psram ? 64 : 8, capL);
+				Legacy(n, k, 2, false, Psram ? 128 : 8, capL);
 				Legacy(n, k, 1, true, Psram ? 256 : 16, capL);
+				Legacy(n, k, 2, true, Psram ? 128 : 8, capL);
 			}
 		}
 
