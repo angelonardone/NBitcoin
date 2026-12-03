@@ -372,6 +372,78 @@ namespace DistricutedCryptographyLib
 			}
 		}
 
+		// ---------------------------------------------------------------- HSM on Ruby (docs/ruby-hsm-mode.md §8)
+
+		static object Gens((int Current, int[] DecryptOnly) g) =>
+			new { success = true, error = "", cancelled = false, current = g.Current, decryptOnly = string.Join(",", g.DecryptOnly) };
+
+		static string HsmCall(Func<string> action)
+		{
+			try
+			{
+				return action();
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Ok(new { success = false, error = "Declined on Ruby", cancelled = true });
+			}
+			catch (Exception e)
+			{
+				return Err(e.Message);
+			}
+		}
+
+		/// <summary>The HSM generations Ruby keeps for a branch (6000 = HSM in memory, 7000 = HSM on Ruby): {"success", "current", "decryptOnly" ("3,2")}.</summary>
+		public string HsmGenerations(string device, int branch) =>
+			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmGenerations(branch)))));
+
+		/// <summary>Rotate the HSM keys of a branch (Ruby asks): {"success", "cancelled", "current", "decryptOnly"}.</summary>
+		public string HsmRotate(string device, int branch) =>
+			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmRotate(branch)))));
+
+		/// <summary>Finish the rotation of a decrypt-only generation (Ruby asks).</summary>
+		public string HsmFinish(string device, int branch, int generation) =>
+			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmFinish(branch, generation)))));
+
+		/// <summary>After a restore of the words (or Replace Ruby): the generations the wallet had, once (Ruby asks).</summary>
+		public string HsmSetGeneration(string device, int branch, int current, string decryptOnly) =>
+			HsmCall(() =>
+			{
+				if (!HsmService.TryParseGenerations(decryptOnly, out var list, out var error))
+					return Err(error);
+				return WithClient(device, c => Ok(Gens(c.HsmSetGeneration(branch, current, list))));
+			});
+
+		/// <summary>The public key of the HSM on Ruby (7000'/generation'/index', 0 = current), normal mode: {"success", "pubkey", "generation"}.</summary>
+		public string HsmGetPubKey(string device, string networkType, int index, int generation) =>
+			HsmCall(() => WithClient(device, c =>
+			{
+				var (pub, g) = c.HsmGetPubKey(RubyClient.ToNetwork(networkType), index, generation);
+				return Ok(new { success = true, error = "", pubkey = pub.ToHex(), generation = g });
+			}));
+
+		/// <summary>
+		/// Starts the HSM on Ruby (after the PIN): Ruby asks; then it is only an HSM until it restarts, and the HSM of this
+		/// process (HsmManager) relays every request to it. apiKey = the API key of hsm.dat (Ruby checks the HMAC itself).
+		/// {"success", "error", "cancelled", "current", "decryptOnly"}.
+		/// </summary>
+		public string HsmEnter(string device, string networkType, string apiKey) =>
+			HsmCall(() =>
+			{
+				var network = RubyClient.ToNetwork(networkType);
+				EnsureConnected(device);
+				var gens = WithClient(device, c => c.HsmGenerations(7000));
+				if (!WithClient(device, c => c.HsmEnter(network, apiKey, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+					return Err("Ruby did not start the HSM");
+				DistricutedCryptographyLib.HsmManager.Clear();
+				if (!DistricutedCryptographyLib.HsmManager.InitializeOnRuby(device, apiKey, gens.Current, string.Join(",", gens.DecryptOnly)))
+					return Err(DistricutedCryptographyLib.HsmManager.GetLastError());
+				return Ok(Gens(gens));
+			});
+
+		/// <summary>The state of Ruby for the HSM: "HSM" when it is in HSM mode (JADE_STATE).</summary>
+		public string HsmState(string device) => Status(device);
+
 		// ---------------------------------------------------------------- keys
 
 		/// <summary>

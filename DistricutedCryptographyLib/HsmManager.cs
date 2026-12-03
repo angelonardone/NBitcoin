@@ -24,7 +24,7 @@ namespace DistricutedCryptographyLib
 		/// The GeneXus procedures pass the request headers as "credentials", a JSON object
 		/// {"authorization", "timestamp", "nonce", "signature"} (HSM.getCredentials).
 		/// </summary>
-		public class HsmManager
+		public partial class HsmManager
 		{
 			public const string HmacScheme = "DC-HSM-HMAC-SHA256";
 			public const int MaxClockSkewSeconds = 300;
@@ -82,18 +82,27 @@ namespace DistricutedCryptographyLib
 			/// <summary>The current generation of the running HSM; 0 when no HSM runs.</summary>
 			public static int GetCurrentGeneration()
 			{
+				if (_rubyDevice != null)
+					return _rubyCurrentGeneration;
 				return _singleton?.CurrentGeneration ?? 0;
 			}
 
 			/// <summary>The generations of the running HSM, current first ("3,2,1"); empty when no HSM runs.</summary>
 			public static string GetLoadedGenerations()
 			{
+				if (_rubyDevice != null)
+					return _rubyGenerations;
 				return _singleton == null ? "" : string.Join(",", _singleton.Generations);
 			}
 
 			/// <summary>"Finish rotation" of one decrypt-only generation, from the HSM page (never by the API).</summary>
 			public static bool FinishGeneration(int generation)
 			{
+				if (_rubyDevice != null)
+				{
+					_lastError = "The rotations of the HSM on Ruby are finished on Ruby (RubyProcessor.HsmFinish)";
+					return false;
+				}
 				if (_singleton == null)
 				{
 					_lastError = "HSM not active";
@@ -140,6 +149,12 @@ namespace DistricutedCryptographyLib
 			/// <summary>Changes the API key or the HMAC option of the running HSM (Regenerate API key, HMAC option).</summary>
 			public static bool SetAccess(string apiKey, bool requireHmac)
 			{
+				if (_rubyDevice != null && !string.IsNullOrEmpty(apiKey))
+				{
+					// the API key of the HSM on Ruby is inside Ruby: it changes only when the HSM is started on Ruby again
+					_lastError = "The HSM on Ruby keeps its API key until it is started again on Ruby";
+					return false;
+				}
 				lock (_accessLock)
 				{
 					Wipe(_apiKey);
@@ -172,17 +187,20 @@ namespace DistricutedCryptographyLib
 				var hash = SHA256.HashData(Encoding.UTF8.GetBytes(apiKey));
 				lock (_accessLock)
 				{
-					return _singleton != null && _apiKeyHash != null && CryptographicOperations.FixedTimeEquals(hash, _apiKeyHash);
+					return (_singleton != null || _rubyDevice != null) && _apiKeyHash != null
+						&& CryptographicOperations.FixedTimeEquals(hash, _apiKeyHash);
 				}
 			}
 
 			public static bool IsActive()
 			{
-				return _singleton != null;
+				return _singleton != null || _rubyDevice != null;
 			}
 
 			public static string GetPublicKey(string credentials, int index)
 			{
+				if (_rubyDevice != null)
+					return RubyPubKey(credentials, "getPubKey", index, null);
 				if (!Authorize(credentials, "getPubKey", index.ToString()))
 					return "";
 
@@ -192,6 +210,8 @@ namespace DistricutedCryptographyLib
 			/// <summary>Public key of index in a given loaded generation (an old one, to verify old signatures); 0 = current.</summary>
 			public static string GetPublicKeyOfGeneration(string credentials, int index, int generation)
 			{
+				if (_rubyDevice != null)
+					return RubyPubKey(credentials, "getPubKeyOfGeneration", index, new() { ["generation"] = generation });
 				if (!Authorize(credentials, "getPubKeyOfGeneration", index.ToString(), generation.ToString()))
 					return "";
 
@@ -200,6 +220,8 @@ namespace DistricutedCryptographyLib
 
 			public static string Sign(string credentials, string message, int index)
 			{
+				if (_rubyDevice != null)
+					return RubySign(credentials, "sign", message, index);
 				if (!Authorize(credentials, "sign", message, index.ToString()))
 					return "";
 				if (string.IsNullOrEmpty(message))
@@ -213,6 +235,8 @@ namespace DistricutedCryptographyLib
 
 			public static string SignSchnorr(string credentials, string message, int index)
 			{
+				if (_rubyDevice != null)
+					return RubySign(credentials, "SignSchnorr", message, index);
 				if (!Authorize(credentials, "SignSchnorr", message, index.ToString()))
 					return "";
 				if (string.IsNullOrEmpty(message))
@@ -226,6 +250,8 @@ namespace DistricutedCryptographyLib
 
 			public static string EncryptToPubKey(string credentials, string message, string recipientPubKey)
 			{
+				if (_rubyDevice != null)
+					return RubyEncryptToPubKey(credentials, message, recipientPubKey);
 				if (!Authorize(credentials, "encryptToPubKey", message, recipientPubKey))
 					return "";
 				if (string.IsNullOrEmpty(message) || string.IsNullOrEmpty(recipientPubKey))
@@ -239,6 +265,8 @@ namespace DistricutedCryptographyLib
 
 			public static string Encrypt(string credentials, string message, int index)
 			{
+				if (_rubyDevice != null)
+					return RubyEncrypt(credentials, message, index);
 				if (!Authorize(credentials, "encrypt", message, index.ToString()))
 					return "";
 				if (string.IsNullOrEmpty(message))
@@ -252,6 +280,8 @@ namespace DistricutedCryptographyLib
 
 			public static string Decrypt(string credentials, string cipher, int index)
 			{
+				if (_rubyDevice != null)
+					return RubyDecrypt(credentials, "decrypt", cipher, index);
 				if (!Authorize(credentials, "decrypt", cipher, index.ToString()))
 					return "";
 				if (string.IsNullOrEmpty(cipher))
@@ -266,6 +296,8 @@ namespace DistricutedCryptographyLib
 			/// <summary>Decrypts with whichever loaded generation opens the message and encrypts it again to the current one.</summary>
 			public static string Reencrypt(string credentials, string cipher, int index)
 			{
+				if (_rubyDevice != null)
+					return RubyDecrypt(credentials, "reencrypt", cipher, index);
 				if (!Authorize(credentials, "reencrypt", cipher, index.ToString()))
 					return "";
 				if (string.IsNullOrEmpty(cipher))
@@ -281,6 +313,9 @@ namespace DistricutedCryptographyLib
 			{
 				_singleton?.Clear();
 				_singleton = null;
+				_rubyDevice = null;
+				_rubyCurrentGeneration = 0;
+				_rubyGenerations = "";
 				SetAccess("", false);
 			}
 

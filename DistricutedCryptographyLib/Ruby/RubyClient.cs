@@ -464,6 +464,84 @@ namespace DistricutedCryptographyLib
 			}
 		}
 
+		// ---------------------------------------------------------------- HSM on Ruby (docs/ruby-hsm-mode.md §8)
+
+		/// <summary>The generations of an HSM branch (6000 = the HSM in memory, 7000 = the HSM on Ruby) kept by Ruby.</summary>
+		public (int Current, int[] DecryptOnly) HsmGenerations(int branch) =>
+			ReadGenerations(Call("hsm_generations", P(("branch", branch))));
+
+		/// <summary>Rotate the keys of a branch: Ruby asks on its screen. Returns the new generations.</summary>
+		public (int Current, int[] DecryptOnly) HsmRotate(int branch) =>
+			ReadGenerations(Call("hsm_rotate", P(("branch", branch)), waitsForUser: true));
+
+		/// <summary>Finish the rotation of a decrypt-only generation: Ruby asks on its screen.</summary>
+		public (int Current, int[] DecryptOnly) HsmFinish(int branch, int generation) =>
+			ReadGenerations(Call("hsm_finish", P(("branch", branch), ("generation", generation)), waitsForUser: true));
+
+		/// <summary>After a restore of the words: the generations the wallet had (only while never rotated); Ruby asks.</summary>
+		public (int Current, int[] DecryptOnly) HsmSetGeneration(int branch, int current, IEnumerable<int> decryptOnly) =>
+			ReadGenerations(Call("hsm_set_generation", P(("branch", branch), ("current", current),
+				("decrypt_only", decryptOnly.Select(g => (object?)(long)g).ToList())), waitsForUser: true));
+
+		static (int, int[]) ReadGenerations(object? result)
+		{
+			if (result is not IDictionary<string, object?> map || !map.TryGetValue("current", out var c) || c is not long current)
+				throw new RubyException(RubyException.ProtocolError, "Invalid HSM generations reply");
+			var list = (map.TryGetValue("decrypt_only", out var d) ? d as List<object?> : null) ?? new List<object?>();
+			return ((int)current, list.Select(o => o is long l ? (int)l : 0).ToArray());
+		}
+
+		/// <summary>The public key of the HSM on Ruby m/86'/c'/0'/7000'/&lt;generation&gt;'/&lt;index&gt;' (0 = the current generation), normal mode.</summary>
+		public (PubKey PubKey, int Generation) HsmGetPubKey(Network network, int index, int generation = 0)
+		{
+			var r = Call("hsm_get_pubkey", P(("network", ToRubyNetwork(network)), ("index", index), ("generation", generation)))
+				as IDictionary<string, object?> ?? throw new RubyException(RubyException.ProtocolError, "Invalid hsm_get_pubkey reply");
+			return (new PubKey((byte[])r["pubkey"]!), (int)(long)r["generation"]!);
+		}
+
+		/// <summary>
+		/// Starts the HSM on Ruby: the API key goes encrypted to Ruby (BIE1 to an ephemeral key of Ruby), with the UTC time
+		/// (Ruby's clock for the HMAC timestamps). Ruby asks on its screen; then it clears its wallet and answers only
+		/// HsmRequest until it restarts. Throws RubyException UserCancelled when declined.
+		/// </summary>
+		public bool HsmEnter(Network network, string apiKey, long utcTime)
+		{
+			if (string.IsNullOrEmpty(apiKey))
+				throw new ArgumentException("No API key", nameof(apiKey));
+			lock (_sync)
+			{
+				if (ResultOrThrow(SendAndReceive(NewId(), "hsm_enter", P(("network", ToRubyNetwork(network)), ("time", utcTime)), true))
+					is not byte[] rubyKey || rubyKey.Length != 33 || !PubKey.TryCreatePubKey(rubyKey, out var rubyPubKey))
+				{
+					try
+					{
+						ResultOrThrow(SendAndReceive(NewId(), "cancel", null, false));
+					}
+					catch (RubyException)
+					{
+					}
+					throw new RubyException(RubyException.ProtocolError, "Invalid hsm_enter reply");
+				}
+				var encrypted = Convert.FromBase64String(rubyPubKey.Encrypt(apiKey));
+				return ResultOrThrow(SendAndReceive(NewId(), "hsm_enter_data", P(("api_key", encrypted)), true)) is true;
+			}
+		}
+
+		/// <summary>
+		/// One request to the HSM on Ruby (HSM mode): the HMAC credentials of the client and the values Ruby needs
+		/// (docs/ruby-hsm-mode.md §8.3). Returns the reply map (pubkey, generation, signature, points).
+		/// </summary>
+		public IDictionary<string, object?> HsmRequest(string op, string timestamp, string nonce, string signature, int index,
+			IDictionary<string, object?>? extra = null)
+		{
+			var prms = P(("op", op), ("timestamp", timestamp), ("nonce", nonce), ("signature", signature), ("index", index));
+			if (extra != null)
+				foreach (var kv in extra)
+					prms[kv.Key] = kv.Value;
+			return Call("hsm_request", prms) as IDictionary<string, object?>
+				?? throw new RubyException(RubyException.ProtocolError, "Invalid hsm_request reply");
+		}
+
 		/// <summary>
 		/// MuSig2 round 1 (Ruby firmware 2026-11-17, RUBY-GROUPS.md 2.4): Ruby checks the MuSig2 inputs of the payment
 		/// (BIP373 participants, its key, the leaf or the internal key) and makes its nonces without asking anything.
