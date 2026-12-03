@@ -237,13 +237,17 @@ namespace DistricutedCryptographyLib
 			}
 			try
 			{
+				EnsureConnected(device);
 				return WithClient(device, c =>
 				{
 					c.PinOracle = oracle.HandleRequest;
 					try
 					{
 						var unlocked = c.AuthUser(RubyClient.ToNetwork(networkType));
-						var state = Convert.ToString(V(c.GetVersionInfo(), "JADE_STATE"));
+						// After a wrong PIN Ruby answers false and then shows "Incorrect PIN!" until the user presses
+						// Continue: it answers nothing else meanwhile, so asking its state there timed out after 30 s
+						// and the page said "Ruby did not answer in time" instead of the wrong PIN (2026-12-03).
+						var state = unlocked ? Convert.ToString(V(c.GetVersionInfo(), "JADE_STATE")) : "LOCKED";
 						return Ok(new
 						{
 							success = true,
