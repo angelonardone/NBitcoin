@@ -44,6 +44,40 @@ namespace DistricutedCryptographyLib
 		/// <summary>What the last request did (for logs and screens): set_pin, get_pin, bad_pin 1/3 ... erased.</summary>
 		public string LastResult { get; private set; } = "";
 
+		/// <summary>
+		/// The record (hex(sha256(pin pubkey)), one per device) of the last set_pin / get_pin that worked: the device
+		/// that just set or entered its PIN. "Replace Ruby" keeps only this one (RemoveRecordsExcept).
+		/// </summary>
+		public string LastRecordId { get; private set; } = "";
+
+		/// <summary>The device records (hex(sha256(pin pubkey))).</summary>
+		public IReadOnlyList<string> RecordIds
+		{
+			get
+			{
+				lock (_sync)
+					return _records.Keys.ToList();
+			}
+		}
+
+		/// <summary>
+		/// Removes every device record except <paramref name="recordId"/> ("Replace Ruby": the lost Ruby can no longer
+		/// be opened with this wallet). Returns how many were removed.
+		/// </summary>
+		public int RemoveRecordsExcept(string recordId)
+		{
+			recordId = (recordId ?? "").ToLowerInvariant();
+			lock (_sync)
+			{
+				if (!_records.ContainsKey(recordId))
+					throw new InvalidOperationException("The record to keep is not in the oracle");
+				var others = _records.Keys.Where(k => k != recordId).ToList();
+				foreach (var k in others)
+					_records.Remove(k);
+				return others.Count;
+			}
+		}
+
 		/// <summary>The oracle public key (33 bytes) that Ruby must be paired with.</summary>
 		public byte[] PublicKey => _serverKey.PubKey.ToBytes();
 
@@ -157,6 +191,7 @@ namespace DistricutedCryptographyLib
 
 			lock (_sync)
 			{
+				LastRecordId = "";
 				using var sessionKey = SessionKey(cke.ToBytes(), replayCounter);
 				var payload = RubyEcdhAes.Decrypt(sessionKey, cke, encrypted, LabelRequest);
 				byte[] aesKey;
@@ -357,6 +392,7 @@ namespace DistricutedCryptographyLib
 			{
 				SaveRecord(pinPubKeyHash, savedHps, savedKey, pinPubKey, 0, replayCounter);
 				LastResult = "get_pin";
+				LastRecordId = Convert.ToHexString(pinPubKeyHash).ToLowerInvariant();
 				return savedKey;
 			}
 
@@ -392,6 +428,7 @@ namespace DistricutedCryptographyLib
 			var newKey = HMACSHA256.HashData(ourRandom, entropy);
 			SaveRecord(pinPubKeyHash, SHA256.HashData(pinSecret), newKey, pinPubKey, 0, new byte[ReplayCounterLen]);
 			LastResult = "set_pin";
+			LastRecordId = Convert.ToHexString(pinPubKeyHash).ToLowerInvariant();
 
 			var clientKey = HMACSHA256.HashData(newKey, pinSecret);
 			CryptographicOperations.ZeroMemory(ourRandom);

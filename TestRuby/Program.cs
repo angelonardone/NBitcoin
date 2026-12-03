@@ -3,6 +3,7 @@
 //   dotnet run -- offline                 CBOR, ECDH-AES and the software utility keys (no device)
 //   dotnet run -- tcp:127.0.0.1:30131     + the emulator (DEBUG + CI firmware: auto-confirms the screens)
 //   dotnet run -- COM5                    + a real Ruby with a DEBUG firmware (confirm on the device)
+//   dotnet run -- replace tcp:127.0.0.1:30131  "Replace Ruby": same oracle, new device record, the old one removed
 //   dotnet run -- groups tcp:127.0.0.1:30131   group payments with a Ruby member (needs the local RegTest node)
 //   dotnet run -- bounty tcp:127.0.0.1:30131   the bounty of a Time Encrypted Vault paid by a Ruby wallet (same)
 //
@@ -47,6 +48,14 @@ if (args.Length > 1 && args[0] == "bounty")
 	return failures == 0 ? 0 : 1;
 }
 
+if (args.Length > 1 && args[0] == "replace")
+{
+	// "Replace Ruby": a blank Ruby with the same oracle of an existing wallet (docs/ruby-replace-device.md)
+	ReplaceTests.Run(args[1], TestMnemonic, Check);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
+}
+
 if (args.Length > 1 && args[0] == "groups")
 {
 	// group payments with a Ruby member, against the CI emulator and the local RegTest node
@@ -62,6 +71,7 @@ if (device != "offline")
 {
 	DeviceTests(device);
 	KbFlowTests.Run(device, TestMnemonic, Check); // after DeviceTests closed its connection
+	ReplaceTests.Run(device, TestMnemonic, Check);
 	ChildMnemonicProcessorTests(device);
 }
 

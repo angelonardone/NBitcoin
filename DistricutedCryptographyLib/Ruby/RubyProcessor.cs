@@ -248,6 +248,107 @@ namespace DistricutedCryptographyLib
 			}
 		}
 
+		/// <summary>
+		/// "Replace Ruby" (docs/ruby-replace-device.md): a blank Ruby (new, or after a Factory Reset) takes the place of
+		/// the lost or broken Ruby of an EXISTING wallet, with the same blind oracle. Ruby is paired with the oracle of the
+		/// wallet, the user restores the words of the wallet on Ruby and chooses a new PIN (a new device record in the
+		/// oracle), and the fingerprint of the restored wallet must be <paramref name="fingerprint"/> (RubyFingerprint of
+		/// the wallet). Then every other device record is removed: the old Ruby can no longer open this wallet.
+		/// Returns {"success", "error", "notBlank" (Ruby has a wallet with a PIN: reset it first), "wrongWords" (the
+		/// fingerprint is another one), "fingerprint" (what Ruby has), "removedRecords", "encryptedOracle"}.
+		/// encryptedOracle is the new state only on success; on any failure it is the state received, unchanged, so the
+		/// wallet file stays as it was (a record the new Ruby may have added is dropped with it: reset Ruby and retry).
+		/// </summary>
+		public string ReplaceDevice(string device, string networkType, string oracleKey, string encryptedOracle,
+			string fingerprint)
+		{
+			string Fail(string error, bool notBlank = false, bool wrongWords = false, string found = "") => Ok(new
+			{
+				success = false, error, notBlank, wrongWords, fingerprint = found, removedRecords = 0, encryptedOracle
+			});
+			const string ResetFirst = "This Ruby already has a wallet with a PIN. Reset Ruby first (Options > Device > Factory Reset) and try again";
+
+			RubyPinOracle oracle;
+			try
+			{
+				oracle = DecryptOracle(oracleKey, encryptedOracle);
+			}
+			catch (Exception e)
+			{
+				return Fail("Invalid oracle state: " + e.Message);
+			}
+			var expected = (fingerprint ?? "").Trim().ToLowerInvariant();
+			if (expected.Length != 8)
+				return Fail("The wallet has no Ruby fingerprint");
+			try
+			{
+				var network = RubyClient.ToNetwork(networkType);
+				return WithClient(device, c =>
+				{
+					// Blank = no PIN on Ruby: UNINIT (nothing) or UNSAVED (words in memory, no PIN yet). LOCKED has a PIN;
+					// a READY Ruby with a PIN is caught below (the pairing is refused, or no set_pin is made).
+					var state = Convert.ToString(V(c.GetVersionInfo(), "JADE_STATE")) ?? "";
+					if (state is "LOCKED" or "TEMP")
+						return Fail(ResetFirst, notBlank: true);
+					try
+					{
+						c.PairWalletOracle(oracle.PublicKey);
+					}
+					catch (RubyException e) when (e.Message.Contains("initialized", StringComparison.OrdinalIgnoreCase))
+					{
+						return Fail(ResetFirst, notBlank: true);
+					}
+
+					c.PinOracle = oracle.HandleRequest;
+					bool unlocked;
+					try
+					{
+						unlocked = c.AuthUser(network);
+					}
+					finally
+					{
+						c.PinOracle = null;
+					}
+					if (!unlocked)
+						return Fail("Ruby was not unlocked");
+					var recordId = oracle.LastRecordId;
+					if (oracle.LastResult != "set_pin" || recordId.Length == 0)
+					{
+						c.Logout();
+						return Fail(ResetFirst, notBlank: true);
+					}
+
+					var found = c.GetMasterFingerprint(network).ToString().ToLowerInvariant();
+					if (found != expected)
+					{
+						c.Logout();
+						return Fail($"The words restored on Ruby are of another wallet (fingerprint {found}, this wallet is {expected}). " +
+							"Reset Ruby and restore the words of this wallet", wrongWords: true, found: found);
+					}
+
+					var removed = oracle.RemoveRecordsExcept(recordId);
+					return Ok(new
+					{
+						success = true,
+						error = "",
+						notBlank = false,
+						wrongWords = false,
+						fingerprint = found,
+						removedRecords = removed,
+						encryptedOracle = EncryptOracle(oracleKey, oracle)
+					});
+				});
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Fail("Cancelled on Ruby");
+			}
+			catch (Exception e)
+			{
+				return Fail(e.Message);
+			}
+		}
+
 		// ---------------------------------------------------------------- keys
 
 		/// <summary>
