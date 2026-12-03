@@ -48,6 +48,14 @@ if (args.Length > 1 && args[0] == "bounty")
 	return failures == 0 ? 0 : 1;
 }
 
+if (args.Length > 1 && args[0] == "hsm")
+{
+	// the HSM on Ruby (docs/ruby-hsm-mode.md): the reserved 7000' branch, then the hsm_* calls
+	HsmRubyTests.Run(args[1], TestMnemonic, Check);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
+}
+
 if (args.Length > 1 && args[0] == "replace")
 {
 	// "Replace Ruby": a blank Ruby with the same oracle of an existing wallet (docs/ruby-replace-device.md)
