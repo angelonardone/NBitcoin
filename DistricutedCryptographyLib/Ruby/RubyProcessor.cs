@@ -55,6 +55,23 @@ namespace DistricutedCryptographyLib
 			}
 		}
 
+		// A connection kept from before Ruby restarted (a Factory Reset reboots Ruby; the emulator restarts when idle)
+		// fails at its first use. Calls that start a flow on a just reset Ruby test it first: a broken one is dropped
+		// by WithClient and the flow opens a new one (2026-12-03: the first Replace Ruby after a Factory Reset failed
+		// with "An established connection was aborted").
+		internal static void EnsureConnected(string device)
+		{
+			try
+			{
+				WithClient(device, c => c.GetVersionInfo());
+			}
+			catch (Exception e) when (e is IOException or TimeoutException or ObjectDisposedException
+				or UnauthorizedAccessException or System.Net.Sockets.SocketException)
+			{
+				// dropped: the next WithClient connects again
+			}
+		}
+
 		public static void Disconnect(string device)
 		{
 			lock (ClientsLock)
@@ -192,6 +209,7 @@ namespace DistricutedCryptographyLib
 			try
 			{
 				var oracle = DecryptOracle(oracleKey, encryptedOracle);
+				EnsureConnected(device);
 				return WithClient(device, c => Ok(new { success = c.PairWalletOracle(oracle.PublicKey), error = "" }));
 			}
 			catch (Exception e)
@@ -283,6 +301,7 @@ namespace DistricutedCryptographyLib
 			try
 			{
 				var network = RubyClient.ToNetwork(networkType);
+				EnsureConnected(device);
 				return WithClient(device, c =>
 				{
 					// Blank = no PIN on Ruby: UNINIT (nothing) or UNSAVED (words in memory, no PIN yet). LOCKED has a PIN;
