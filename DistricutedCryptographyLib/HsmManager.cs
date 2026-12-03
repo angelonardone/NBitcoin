@@ -38,6 +38,7 @@ namespace DistricutedCryptographyLib
 			static readonly Dictionary<string, long> _nonces = new Dictionary<string, long>(); // nonce -> expiry (Unix s)
 
 			[ThreadStatic] static string? _lastError;
+			[ThreadStatic] static int _lastGeneration;
 
 			/// <summary>A new random API key: 32 bytes as 64 lowercase hex characters.</summary>
 			public static string NewApiKey()
@@ -45,27 +46,29 @@ namespace DistricutedCryptographyLib
 				return Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 			}
 
-			public static bool Initialize(string extPrivKey, string networkType, string apiKey, bool requireHmac)
+			/// <summary>
+			/// Starts the HSM (docs/hsm-key-rotation.md). hsmRootExtPrivKey is the HSM root .../6000'; the HSM keeps only the
+			/// generations it is given (6000'/&lt;generation&gt;'), never the root. currentGeneration signs, encrypts and gives the
+			/// public keys; decryptOnlyGenerations ("1,2") only decrypt and reencrypt, until each rotation is finished.
+			/// </summary>
+			public static bool Initialize(string hsmRootExtPrivKey, string networkType, int currentGeneration, string decryptOnlyGenerations,
+				string apiKey, bool requireHmac)
 			{
 				if (_singleton != null)
 				{
 					_lastError = "HSM already initialized";
 					return false;
 				}
-
-				Network network;
-				switch ((networkType ?? "").ToLower())
+				if (!TryNetwork(networkType, out var network))
+					return false;
+				if (!HsmService.TryParseGenerations(decryptOnlyGenerations, out var decryptOnly, out var error))
 				{
-					case "mainnet": network = Network.Main; break;
-					case "testnet": network = Network.TestNet; break;
-					case "regtest": network = Network.RegTest; break;
-					default:
-						_lastError = "Unknown network type";
-						return false;
+					_lastError = error;
+					return false;
 				}
 
 				var service = new HsmService();
-				if (!service.InitializeFromExtendedPrivateKey(extPrivKey, network))
+				if (!service.Initialize(hsmRootExtPrivKey, network, currentGeneration, decryptOnly))
 				{
 					_lastError = service.LastError;
 					return false;
@@ -74,6 +77,64 @@ namespace DistricutedCryptographyLib
 				SetAccess(apiKey, requireHmac);
 				_lastError = "";
 				return true;
+			}
+
+			/// <summary>The current generation of the running HSM; 0 when no HSM runs.</summary>
+			public static int GetCurrentGeneration()
+			{
+				return _singleton?.CurrentGeneration ?? 0;
+			}
+
+			/// <summary>The generations of the running HSM, current first ("3,2,1"); empty when no HSM runs.</summary>
+			public static string GetLoadedGenerations()
+			{
+				return _singleton == null ? "" : string.Join(",", _singleton.Generations);
+			}
+
+			/// <summary>"Finish rotation" of one decrypt-only generation, from the HSM page (never by the API).</summary>
+			public static bool FinishGeneration(int generation)
+			{
+				if (_singleton == null)
+				{
+					_lastError = "HSM not active";
+					return false;
+				}
+				bool ok = _singleton.FinishGeneration(generation);
+				_lastError = ok ? "" : _singleton.LastError;
+				return ok;
+			}
+
+			/// <summary>
+			/// "Find my generation" after a restore: the first generation (1..maxGeneration) whose key at index is pubKey;
+			/// 0 when none is (see GetLastError). Needs the HSM root .../6000', so it runs while the wallet is opened.
+			/// </summary>
+			public static int FindGeneration(string hsmRootExtPrivKey, string networkType, int index, string pubKey, int maxGeneration)
+			{
+				if (!TryNetwork(networkType, out var network))
+					return 0;
+				int g = HsmService.FindGeneration(hsmRootExtPrivKey, network, index, pubKey ?? "", maxGeneration, out var error);
+				_lastError = error;
+				return g;
+			}
+
+			/// <summary>The generation used by the last operation of this thread (sign, encrypt, decrypt, ...); 0 after an error.</summary>
+			public static int GetLastGeneration()
+			{
+				return _lastGeneration;
+			}
+
+			static bool TryNetwork(string networkType, out Network network)
+			{
+				switch ((networkType ?? "").ToLower())
+				{
+					case "mainnet": network = Network.Main; return true;
+					case "testnet": network = Network.TestNet; return true;
+					case "regtest": network = Network.RegTest; return true;
+					default:
+						network = Network.Main;
+						_lastError = "Unknown network type";
+						return false;
+				}
 			}
 
 			/// <summary>Changes the API key or the HMAC option of the running HSM (Regenerate API key, HMAC option).</summary>
@@ -125,7 +186,16 @@ namespace DistricutedCryptographyLib
 				if (!Authorize(credentials, "getPubKey", index.ToString()))
 					return "";
 
-				return Result(_singleton!.GetDerivedPublicKey(index));
+				return Result(_singleton!.GetDerivedPublicKey(index, 0, out int g), g);
+			}
+
+			/// <summary>Public key of index in a given loaded generation (an old one, to verify old signatures); 0 = current.</summary>
+			public static string GetPublicKeyOfGeneration(string credentials, int index, int generation)
+			{
+				if (!Authorize(credentials, "getPubKeyOfGeneration", index.ToString(), generation.ToString()))
+					return "";
+
+				return Result(_singleton!.GetDerivedPublicKey(index, generation, out int g), g);
 			}
 
 			public static string Sign(string credentials, string message, int index)
@@ -138,7 +208,7 @@ namespace DistricutedCryptographyLib
 					return "";
 				}
 
-				return Result(_singleton!.Sign(message, index));
+				return Result(_singleton!.Sign(message, index, out int g), g);
 			}
 
 			public static string SignSchnorr(string credentials, string message, int index)
@@ -151,7 +221,7 @@ namespace DistricutedCryptographyLib
 					return "";
 				}
 
-				return Result(_singleton!.SignSchnorr(message, index));
+				return Result(_singleton!.SignSchnorr(message, index, out int g), g);
 			}
 
 			public static string EncryptToPubKey(string credentials, string message, string recipientPubKey)
@@ -164,7 +234,7 @@ namespace DistricutedCryptographyLib
 					return "";
 				}
 
-				return Result(_singleton!.EncryptToPubKey(message, recipientPubKey));
+				return Result(_singleton!.EncryptToPubKey(message, recipientPubKey), 0);
 			}
 
 			public static string Encrypt(string credentials, string message, int index)
@@ -177,7 +247,7 @@ namespace DistricutedCryptographyLib
 					return "";
 				}
 
-				return Result(_singleton!.Encrypt(message, index));
+				return Result(_singleton!.Encrypt(message, index, out int g), g);
 			}
 
 			public static string Decrypt(string credentials, string cipher, int index)
@@ -190,7 +260,21 @@ namespace DistricutedCryptographyLib
 					return "";
 				}
 
-				return Result(_singleton!.Decrypt(cipher, index));
+				return Result(_singleton!.Decrypt(cipher, index, out int g), g);
+			}
+
+			/// <summary>Decrypts with whichever loaded generation opens the message and encrypts it again to the current one.</summary>
+			public static string Reencrypt(string credentials, string cipher, int index)
+			{
+				if (!Authorize(credentials, "reencrypt", cipher, index.ToString()))
+					return "";
+				if (string.IsNullOrEmpty(cipher))
+				{
+					_lastError = "Empty message";
+					return "";
+				}
+
+				return Result(_singleton!.Reencrypt(cipher, index, out int g), g);
 			}
 
 			public static void Clear()
@@ -217,10 +301,11 @@ namespace DistricutedCryptographyLib
 				return sb.ToString();
 			}
 
-			static string Result(string? value)
+			static string Result(string? value, int generation)
 			{
 				value ??= "";
 				_lastError = value.Length == 0 ? (_singleton?.LastError ?? "HSM not active") : "";
+				_lastGeneration = value.Length == 0 ? 0 : generation;
 				return value;
 			}
 
@@ -228,6 +313,7 @@ namespace DistricutedCryptographyLib
 			static bool Authorize(string credentials, string operation, params string[] parameters)
 			{
 				_lastError = "";
+				_lastGeneration = 0;
 				if (_singleton == null)
 				{
 					_lastError = "HSM not active";
