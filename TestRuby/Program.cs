@@ -5,6 +5,7 @@
 //   dotnet run -- COM5                    + a real Ruby with a DEBUG firmware (confirm on the device)
 //   dotnet run -- replace tcp:127.0.0.1:30131  "Replace Ruby": same oracle, new device record, the old one removed
 //   dotnet run -- groups tcp:127.0.0.1:30131   group payments with a Ruby member (needs the local RegTest node)
+//   dotnet run -- sizes tcp:127.0.0.1:30145    the most coins Ruby signs in one payment (CI emulator without PSRAM)
 //   dotnet run -- bounty tcp:127.0.0.1:30131   the bounty of a Time Encrypted Vault paid by a Ruby wallet (same)
 //
 // The device tests load a test mnemonic with debug_set_mnemonic: never run them on a Ruby holding real funds.
@@ -61,6 +62,14 @@ if (args.Length > 1 && args[0] == "replace")
 {
 	// "Replace Ruby": a blank Ruby with the same oracle of an existing wallet (docs/ruby-replace-device.md)
 	ReplaceTests.Run(args[1], TestMnemonic, Check);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
+}
+
+if (args.Length > 1 && args[0] == "sizes")
+{
+	// the largest payment Ruby signs (17 KB messages without PSRAM), against the CI emulator: no RegTest node
+	SizeTests.Run(args[1], TestMnemonic, Check);
 	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
 	return failures == 0 ? 0 : 1;
 }
