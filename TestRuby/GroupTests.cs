@@ -102,35 +102,35 @@ internal static class GroupTests
 			return;
 		}
 
-		// 1. software A starts with +10 % / +50 %, Ruby is the last signer and chooses +50 %
+		// 1. software A starts with +50 % (2026-12-01: one higher fee), Ruby is the last signer and chooses +50 %
 		{
 			var g = Group(2);
 			check("FromSDT 2of3", gp.FromSDT(g), "");
 			var utxos = Fund(gp);
 			var change = J(gp.CreateLegacyAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
-			var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "10,50", false, "RegTest"));
+			var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "50", false, "RegTest"));
 			check("build 2of3", built.GetProperty("success").GetBoolean(), built.GetProperty("error").GetString()!);
 			var s1 = J(gp.SignLegacySpend(built.GetProperty("bundle").GetString()!, a.Derive(0).ToString(net), a.Derive(1).ToString(net), -1, "RegTest"));
-			check("software A signs the 3 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, s1.GetProperty("error").GetString()!);
+			check("software A signs the 2 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, s1.GetProperty("error").GetString()!);
 			var s2 = J(gp.SignLegacySpendWithRuby(s1.GetProperty("bundle").GetString()!, device, X(rubyAccount.Derive(0)), X(rubyAccount.Derive(1)), 50, "RegTest"));
 			check("Ruby signs last, +50 %", s2.GetProperty("success").GetBoolean() && s2.GetProperty("complete").GetBoolean(), s2.GetProperty("error").GetString()!);
 			if (s2.GetProperty("success").GetBoolean())
 				Broadcast(s2, "2of3 (A + Ruby) accepted by the node and mined");
 		}
 
-		// 2. Ruby starts (signs the 3 levels on Ruby), software B is the last signer and chooses +10 %
+		// 2. Ruby starts (signs the 2 levels on Ruby), software B is the last signer and chooses +50 %
 		{
 			var g = Group(2);
 			gp.FromSDT(g);
 			var utxos = Fund(gp);
 			var change = J(gp.CreateLegacyAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
-			var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "10,50", false, "RegTest"));
+			var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "50", false, "RegTest"));
 			var s1 = J(gp.SignLegacySpendWithRuby(built.GetProperty("bundle").GetString()!, device, X(rubyAccount.Derive(0)), X(rubyAccount.Derive(1)), -1, "RegTest"));
-			check("Ruby starts: signs the 3 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, s1.GetProperty("error").GetString()!);
+			check("Ruby starts: signs the 2 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, s1.GetProperty("error").GetString()!);
 			var again = J(gp.SignLegacySpendWithRuby(s1.GetProperty("bundle").GetString()!, device, X(rubyAccount.Derive(0)), X(rubyAccount.Derive(1)), -1, "RegTest"));
 			check("Ruby can not sign twice", !again.GetProperty("success").GetBoolean(), again.GetProperty("error").GetString()!);
-			var s2 = J(gp.SignLegacySpend(s1.GetProperty("bundle").GetString()!, b.Derive(0).ToString(net), b.Derive(1).ToString(net), 10, "RegTest"));
-			check("software B signs last, +10 %", s2.GetProperty("success").GetBoolean() && s2.GetProperty("complete").GetBoolean(), s2.GetProperty("error").GetString()!);
+			var s2 = J(gp.SignLegacySpend(s1.GetProperty("bundle").GetString()!, b.Derive(0).ToString(net), b.Derive(1).ToString(net), 50, "RegTest"));
+			check("software B signs last, +50 %", s2.GetProperty("success").GetBoolean() && s2.GetProperty("complete").GetBoolean(), s2.GetProperty("error").GetString()!);
 			if (s2.GetProperty("success").GetBoolean())
 				Broadcast(s2, "2of3 (Ruby + B) accepted by the node and mined");
 		}
@@ -160,7 +160,7 @@ internal static class GroupTests
 		}
 
 		// 5. a group whose members gave their account keys (2026-11-13): registered on Ruby, Ruby starts a payment with
-		//    +10 % / +50 % (the 3 levels on ONE confirmation: the CI firmware confirms by itself, so the check is that
+		//    +50 % (the 2 levels on ONE confirmation: the CI firmware confirms by itself, so the check is that
 		//    Ruby signed every level and that the change carried the keys of the group), B is the last signer (+50 %)
 		{
 			var g = Group(2, withAccounts: true);
@@ -168,10 +168,10 @@ internal static class GroupTests
 			var sg = J(gp.GetLegacyDescriptor(true, "RegTest"));
 			var utxos = Fund(gp);
 			var change = J(gp.CreateLegacyAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
-			var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "10,50", false, "RegTest"));
+			var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "50", false, "RegTest"));
 			var before = ruby.GetRegisteredMultisigs().Count;
 			var s1 = J(gp.SignLegacySpendWithRuby(built.GetProperty("bundle").GetString()!, device, X(rubyAccount.Derive(0)), X(rubyAccount.Derive(1)), -1, "RegTest"));
-			check("registered group: Ruby starts and signs the 3 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, s1.GetProperty("error").GetString()!);
+			check("registered group: Ruby starts and signs the 2 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, s1.GetProperty("error").GetString()!);
 			var regs = ruby.GetRegisteredMultisigs();
 			check("the group is registered on Ruby", regs.Keys.Any(k => k.StartsWith("RubyReg-")), string.Join(", ", regs.Keys) + $" (before: {before})");
 			// the same payment again: the registration is identical, nothing new
