@@ -169,7 +169,9 @@ internal static class SizeTests
 		_counter = new CountingTransport(inner);
 		// the CI emulator confirms by itself: a sign_psbt that takes minutes is a Ruby that hangs (2026-12-01: 76 key
 		// path coins, 16.8 KB, left Ruby at 95 % CPU answering not even ping)
-		_client = new RubyClient(_counter) { UserTimeoutMs = UserTimeoutMs };
+		// the checks of the client (B1: refuse an oversized request here; B3: clean the line after a refusal) are off:
+		// this test measures Ruby itself, and Recover below does the cleaning and reports what the next request got
+		_client = new RubyClient(_counter) { UserTimeoutMs = UserTimeoutMs, CheckRequestSize = false, CleanLineAfterRefusal = false };
 		// TESTRUBY_SIZES_LOG=1: the firmware log (a firmware built with --log-cbor sends it over the RPC connection)
 		if (Environment.GetEnvironmentVariable("TESTRUBY_SIZES_LOG") == "1")
 			_client.Log = line =>

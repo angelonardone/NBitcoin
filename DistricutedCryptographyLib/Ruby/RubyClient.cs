@@ -4,7 +4,7 @@ using NBitcoin;
 namespace DistricutedCryptographyLib
 {
 	/// <summary>An error returned by Ruby ({ "error": { "code", "message" } }) or found in its reply.</summary>
-	public sealed class RubyException : Exception
+	public class RubyException : Exception
 	{
 		// Error codes of the firmware (utils/cbor_rpc.h)
 		public const int InvalidRequest = -32600;
@@ -21,6 +21,28 @@ namespace DistricutedCryptographyLib
 		public RubyException(int code, string message) : base(message)
 		{
 			Code = code;
+		}
+	}
+
+	/// <summary>
+	/// A request refused here, before sending it, because Ruby would not take it (docs/ruby-message-size.md §10, B1):
+	/// larger than its input buffer (Ruby answers "Invalid RPC Request message" and the rest of the message breaks the
+	/// next request), a payment of more coins than Ruby signs, or a payment that would make a Ruby without PSRAM run
+	/// out of memory after the user confirmed. The message tells the user what to do.
+	/// </summary>
+	public sealed class RubyRequestTooLargeException : RubyException
+	{
+		public string Method { get; }
+		/// <summary>The encoded request, in bytes.</summary>
+		public int Bytes { get; }
+		/// <summary>The limit it went over (bytes, or coins for MaxTxInputs).</summary>
+		public int Limit { get; }
+
+		public RubyRequestTooLargeException(string method, int bytes, int limit, string message) : base(InvalidRequest, message)
+		{
+			Method = method;
+			Bytes = bytes;
+			Limit = limit;
 		}
 	}
 
@@ -66,6 +88,50 @@ namespace DistricutedCryptographyLib
 		public Func<IDictionary<string, object?>, object?>? PinOracle { get; set; }
 
 		public string Description => _transport.Description;
+
+		// ---------------------------------------------------------------- the size of a request (docs/ruby-message-size.md §10: B1, B3)
+
+		/// <summary>Ruby's input buffer on a board without PSRAM (M5Stack Basic): a larger message is refused ("Invalid RPC Request message").</summary>
+		public const int MaxRequestBytesWithoutPsram = 17 * 1024;
+		/// <summary>Ruby's input buffer on a board with PSRAM (M5Stack FIRE).</summary>
+		public const int MaxRequestBytesWithPsram = 401 * 1024;
+		/// <summary>
+		/// Without PSRAM, a payment of many single-key coins just under the buffer made Ruby run out of memory while it
+		/// serialised the signed PSBT, after the user confirmed (ruby-1.0.2: the personal wallet signed 86 coins at
+		/// 15 865 bytes and hung at 87 / 16 048 bytes; the Delegated owner alone signed 74 / 16 363 and hung at 75;
+		/// ruby-message-size.md §7). A group member never gets there: his payment fills the buffer at about 41 coins at
+		/// most, and signed up to 17 394 bytes. So the rule needs both: over these bytes AND at least these coins.
+		/// </summary>
+		public const int OomRequestBytesWithoutPsram = 15_500;
+		public const int OomInputsWithoutPsram = 64;
+		/// <summary>MAX_TX_INPUTS of the firmware: Ruby refuses a payment with more coins ("Too many transaction inputs").</summary>
+		public const int MaxTxInputs = 256;
+
+		/// <summary>The largest request this Ruby takes (its input buffer), learned from get_version_info; 0 until then.</summary>
+		public int MaxRequestBytes { get; private set; }
+		/// <summary>Whether this Ruby has PSRAM (JADE_FREE_SPIRAM of get_version_info); false until known.</summary>
+		public bool HasPsram { get; private set; }
+		/// <summary>
+		/// Refuse here, with a clear message, a request Ruby would refuse or a payment it could not sign, instead of
+		/// sending it (B1). The size tests turn it off to measure Ruby itself.
+		/// </summary>
+		public bool CheckRequestSize { get; set; } = true;
+		/// <summary>
+		/// After Ruby refused an oversized request (the limits were not known yet, or the check is off), wait and ping
+		/// so that the rest of that message does not break the next request (B3). The size tests turn it off.
+		/// </summary>
+		public bool CleanLineAfterRefusal { get; set; } = true;
+		/// <summary>How long Ruby takes to drop the rest of a refused message once the bytes stop (TIMEOUT_TICKS of main/wire.c: 2-3 s).</summary>
+		public int LineCleanDelayMs { get; set; } = 3500;
+
+		private void LearnLimits(IDictionary<string, object?> versionInfo)
+		{
+			// JADE_FREE_SPIRAM: the free PSRAM, 0 on a board without it
+			if (!versionInfo.TryGetValue("JADE_FREE_SPIRAM", out var s) || s is not long spiram)
+				return;
+			HasPsram = spiram > 0;
+			MaxRequestBytes = HasPsram ? MaxRequestBytesWithPsram : MaxRequestBytesWithoutPsram;
+		}
 
 		public RubyClient(IRubyTransport transport)
 		{
@@ -177,8 +243,43 @@ namespace DistricutedCryptographyLib
 			var request = new Dictionary<string, object?> { ["method"] = method, ["id"] = id };
 			if (prms != null)
 				request["params"] = prms;
-			_transport.Write(RubyCbor.Encode(request));
-			return ReadReply(id, waitsForUser ? UserTimeoutMs : TimeoutMs);
+			var bytes = RubyCbor.Encode(request);
+			// B1: Ruby refuses a message larger than its buffer, and the rest of that message breaks the next request
+			if (CheckRequestSize && MaxRequestBytes > 0 && bytes.Length > MaxRequestBytes)
+				throw new RubyRequestTooLargeException(method, bytes.Length, MaxRequestBytes,
+					$"The request {method} is too large for this Ruby: {bytes.Length} bytes, it takes at most {MaxRequestBytes} in one message");
+			_transport.Write(bytes);
+			var reply = ReadReply(id, waitsForUser ? UserTimeoutMs : TimeoutMs);
+			// B3: an oversized request got through (limits unknown, or the check off) and Ruby refused it
+			if (CleanLineAfterRefusal && bytes.Length > Math.Max(MaxRequestBytes, MaxRequestBytesWithoutPsram) && IsInvalidRequest(reply))
+				CleanLine();
+			return reply;
+		}
+
+		private static bool IsInvalidRequest(IDictionary<string, object?> reply) =>
+			reply.TryGetValue("error", out var err) && err is IDictionary<string, object?> e
+			&& ((e.TryGetValue("code", out var c) && c is long l && l == RubyException.InvalidRequest)
+				|| (e.TryGetValue("message", out var m) && m is string s && s.Contains("Invalid RPC Request", StringComparison.OrdinalIgnoreCase)));
+
+		// After a refused oversized message its rest stays in Ruby's buffer: when the bytes stop for TIMEOUT_TICKS
+		// (main/wire.c, 2-3 s) Ruby drops them, and the next request first gets one error for them (id "00"). Wait
+		// that long, then send a ping that takes the error (and its own reply), so that the next real request is
+		// answered cleanly (B3: what the size tests do in Recover). Never throws: the caller reports the refusal.
+		private void CleanLine()
+		{
+			try
+			{
+				Thread.Sleep(LineCleanDelayMs);
+				var id = NewId();
+				_transport.Write(RubyCbor.Encode(new Dictionary<string, object?> { ["method"] = "ping", ["id"] = id }));
+				var timeout = Math.Min(TimeoutMs, 5000);
+				var reply = ReadReply(id, timeout);
+				if (!reply.TryGetValue("id", out var rid) || rid as string != id)
+					ReadReply(id, Math.Min(timeout, 2000)); // the error for the rest came first: the ping's own reply follows
+			}
+			catch (Exception)
+			{
+			}
 		}
 
 		private static object? ResultOrThrow(IDictionary<string, object?> reply)
@@ -249,9 +350,13 @@ namespace DistricutedCryptographyLib
 
 		// ---------------------------------------------------------------- calls
 
-		public IDictionary<string, object?> GetVersionInfo() =>
-			Call("get_version_info") as IDictionary<string, object?>
-			?? throw new RubyException(RubyException.ProtocolError, "Invalid get_version_info reply");
+		public IDictionary<string, object?> GetVersionInfo()
+		{
+			var info = Call("get_version_info") as IDictionary<string, object?>
+				?? throw new RubyException(RubyException.ProtocolError, "Invalid get_version_info reply");
+			LearnLimits(info);
+			return info;
+		}
 
 		/// <summary>0 idle, 1 handling a message, 2 in the device menus.</summary>
 		public long Ping() => Call("ping") is long l ? l : -1;
@@ -387,7 +492,72 @@ namespace DistricutedCryptographyLib
 				var parameters = feeOptions != null && feeOptions.Count > 0
 					? P(("network", ToRubyNetwork(network)), ("psbt", psbt), ("fee_options", feeOptions.Cast<object>().ToList()))
 					: P(("network", ToRubyNetwork(network)), ("psbt", psbt));
-				return CallBytes("sign_psbt", parameters);
+				CheckPayment(network, psbt, feeOptions, parameters);
+				try
+				{
+					return CallBytes("sign_psbt", parameters);
+				}
+				catch (RubyRequestTooLargeException e)
+				{
+					throw TooLarge(e.Bytes, e.Limit, CountCoins(network, psbt), feeOptions, false);
+				}
+			}
+		}
+
+		// B1 (docs/ruby-message-size.md §10.3, §15): refuse here a payment Ruby would refuse, or could not sign, with a
+		// message that tells the user what to do, instead of sending it. The encoded request is measured exactly, so
+		// the buffer limit needs no margin; the out-of-memory rule is for a Ruby without PSRAM only.
+		private void CheckPayment(Network network, byte[] psbt, IList<byte[]>? feeOptions, IDictionary<string, object?> parameters)
+		{
+			if (!CheckRequestSize)
+				return;
+			if (MaxRequestBytes == 0)
+			{
+				// the limits are learned from get_version_info, the first call when the wallet connects
+				try
+				{
+					GetVersionInfo();
+				}
+				catch (RubyException)
+				{
+				}
+				if (MaxRequestBytes == 0)
+					return;
+			}
+			var bytes = RubyCbor.Encode(new Dictionary<string, object?> { ["method"] = "sign_psbt", ["id"] = "000000", ["params"] = parameters }).Length;
+			if (bytes > MaxRequestBytes)
+				throw TooLarge(bytes, MaxRequestBytes, CountCoins(network, psbt), feeOptions, false);
+			if (HasPsram)
+			{
+				// a PSBT of more than MaxTxInputs coins has at least 41 bytes per coin
+				if (psbt.Length > MaxTxInputs * 41 && CountCoins(network, psbt) is int coins && coins > MaxTxInputs)
+					throw new RubyRequestTooLargeException("sign_psbt", bytes, MaxTxInputs,
+						$"This payment has {coins} coins: Ruby signs at most {MaxTxInputs} in one payment. Pay with fewer coins (Coin control), or send a smaller amount.");
+			}
+			else if (bytes > OomRequestBytesWithoutPsram && CountCoins(network, psbt) is int coins && coins >= OomInputsWithoutPsram)
+				throw TooLarge(bytes, OomRequestBytesWithoutPsram, coins, feeOptions, true);
+		}
+
+		private static RubyRequestTooLargeException TooLarge(int bytes, int limit, int? coins, IList<byte[]>? feeOptions, bool outOfMemory)
+		{
+			var what = coins is int n ? $"{n} coins, {bytes} bytes" : $"{bytes} bytes";
+			var fee = feeOptions != null && feeOptions.Count > 0 ? ", or without the higher fee" : "";
+			var why = outOfMemory
+				? "a Ruby without PSRAM runs out of memory signing so many coins at once"
+				: $"this Ruby takes at most {limit} bytes in one message";
+			return new RubyRequestTooLargeException("sign_psbt", bytes, limit,
+				$"This payment is too large for Ruby ({what}): {why}. Pay with fewer coins (Coin control), or send a smaller amount{fee}.");
+		}
+
+		private static int? CountCoins(Network network, byte[] psbt)
+		{
+			try
+			{
+				return PSBT.Load(psbt, network).Inputs.Count;
+			}
+			catch (Exception)
+			{
+				return null;
 			}
 		}
 

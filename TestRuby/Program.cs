@@ -1,6 +1,7 @@
 // Tests of the Ruby client of DistricutedCryptographyLib.
 //
 //   dotnet run -- offline                 CBOR, ECDH-AES and the software utility keys (no device)
+//   dotnet run -- limits                  the size checks of RubyClient against a fake Ruby (no device)
 //   dotnet run -- tcp:127.0.0.1:30131     + the emulator (DEBUG + CI firmware: auto-confirms the screens)
 //   dotnet run -- COM5                    + a real Ruby with a DEBUG firmware (confirm on the device)
 //   dotnet run -- replace tcp:127.0.0.1:30131  "Replace Ruby": same oracle, new device record, the old one removed
@@ -39,6 +40,14 @@ void Throws<T>(string name, Action action) where T : Exception
 	{
 		Check(name, false, $"{e.GetType().Name}: {e.Message}");
 	}
+}
+
+if (args.Length > 0 && args[0] == "limits")
+{
+	// the size checks of RubyClient (B1 / B3 of docs/ruby-message-size.md §15) against a fake Ruby: no device
+	LimitTests.Run(Check);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
 }
 
 if (args.Length > 1 && args[0] == "bounty")
@@ -84,6 +93,7 @@ if (args.Length > 1 && args[0] == "groups")
 
 OfflineTests();
 OracleOfflineTests();
+LimitTests.Run(Check);
 var device = args.Length > 0 ? args[0] : "offline";
 if (device != "offline")
 {
