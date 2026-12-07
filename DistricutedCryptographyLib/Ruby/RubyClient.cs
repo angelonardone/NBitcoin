@@ -413,7 +413,11 @@ namespace DistricutedCryptographyLib
 		public bool DebugSetMnemonic(string mnemonic, string? passphrase = null, bool temporaryWallet = false) =>
 			Call("debug_set_mnemonic", P(("mnemonic", mnemonic), ("passphrase", passphrase), ("temporary_wallet", temporaryWallet))) is true;
 
-		/// <summary>The xpub (tpub off mainnet) of a path; an empty path gives the master xpub.</summary>
+		/// <summary>
+		/// The xpub (tpub off mainnet) of a path. Ruby 1.0.4 and newer answer only for an account or below it
+		/// (purpose' 44/48/49/84/86, coin', account', ...); the empty path (master xpub) is refused there: use
+		/// GetMasterFingerprint. An official Jade still answers every path.
+		/// </summary>
 		public string GetXpub(Network network, KeyPath path) =>
 			Call("get_xpub", P(("network", ToRubyNetwork(network)), ("path", path.Indexes.Select(i => (object?)(ulong)i).ToList())))
 				as string ?? throw new RubyException(RubyException.ProtocolError, "Invalid get_xpub reply");
@@ -427,8 +431,35 @@ namespace DistricutedCryptographyLib
 				("path", path.Indexes.Select(i => (object?)(ulong)i).ToList()), ("variant", variant)), waitsForUser: true) as string
 			?? throw new RubyException(RubyException.ProtocolError, "Invalid get_receive_address reply");
 
-		public HDFingerprint GetMasterFingerprint(Network network) =>
-			ExtPubKey.Parse(GetXpub(network, new KeyPath()), network).PubKey.GetHDFingerPrint();
+		// null = not asked yet; false = this device has no get_master_fingerprint (official Jade, Ruby before 1.0.4)
+		bool? _hasMasterFingerprintCall;
+
+		/// <summary>
+		/// The fingerprint of the master key. Ruby 1.0.4 and newer answer get_master_fingerprint (the 4 bytes only):
+		/// the MASTER xpub (public key + chain code of the whole wallet) no longer leaves Ruby, and Ruby's get_xpub
+		/// refuses the empty path. A device without that call (an official Jade, an older Ruby) says "Unknown
+		/// method": there the fingerprint is still computed from the master xpub, as before.
+		/// </summary>
+		public HDFingerprint GetMasterFingerprint(Network network)
+		{
+			if (_hasMasterFingerprintCall != false)
+			{
+				try
+				{
+					if (Call("get_master_fingerprint") is byte[] fp && fp.Length == 4)
+					{
+						_hasMasterFingerprintCall = true;
+						return new HDFingerprint(fp);
+					}
+					throw new RubyException(RubyException.ProtocolError, "Invalid get_master_fingerprint reply");
+				}
+				catch (RubyException e) when (e.Code == RubyException.UnknownMethod)
+				{
+					_hasMasterFingerprintCall = false;
+				}
+			}
+			return ExtPubKey.Parse(GetXpub(network, new KeyPath()), network).PubKey.GetHDFingerPrint();
+		}
 
 		/// <summary>The BIP86 account xpub m/86'/c'/0'.</summary>
 		public ExtPubKey GetAccountXpub(Network network) =>

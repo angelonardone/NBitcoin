@@ -225,6 +225,36 @@ void DeviceTests(string dev)
 			== master.Derive(RubyUtilityKeys.AccountPath(net)).Neuter().ToString(net));
 	}
 
+	// Ruby 1.0.4: the master xpub does not leave Ruby. get_master_fingerprint gives the 4 bytes, and get_xpub
+	// answers only for an account or below it (purpose' 44/48/49/84/86, coin', account', ...).
+	{
+		var net = Network.RegTest;
+		var master = new Mnemonic(TestMnemonic).DeriveExtKey();
+		var fp = ruby.Call("get_master_fingerprint") as byte[];
+		Check("get_master_fingerprint: 4 bytes, the fingerprint of the words",
+			fp != null && fp.Length == 4 && new HDFingerprint(fp) == master.GetPublicKey().GetHDFingerPrint(),
+			fp == null ? "no bytes" : Convert.ToHexString(fp));
+		foreach (var path in new[] { "", "0", "0'", "86'", "86'/1'", "86'/1'/0", "86'/1/0'", "86/1'/0'", "45'/1'/0'",
+			"0'/1'/0'", "83696968'/39'/0'" })
+		{
+			var refused = false; var why = "answered";
+			try { ruby.GetXpub(net, path == "" ? new KeyPath() : KeyPath.Parse("m/" + path)); }
+			catch (RubyException e) { refused = e.Code == RubyException.BadParameters; why = e.Message; }
+			Check($"get_xpub m/{path} refused", refused, why);
+		}
+		foreach (var path in new[] { "86'/1'/0'", "86'/1'/0'/0/5", "84'/1'/0'", "49'/1'/2'", "44'/1'/0'", "48'/1'/0'/1'",
+			"48'/1'/0'/2'", "86'/1'/0'/6000'" })
+		{
+			var kp = KeyPath.Parse("m/" + path);
+			string got; try { got = ruby.GetXpub(net, kp); } catch (RubyException e) { got = e.Message; }
+			Check($"get_xpub m/{path} = the key of the words", got == master.Derive(kp).Neuter().ToString(net), got.Length > 30 ? "" : got);
+		}
+		var withPassphrase = false; var message = "accepted";
+		try { ruby.DebugSetMnemonic(TestMnemonic, "TREZOR"); }
+		catch (RubyException e) { withPassphrase = e.Code == RubyException.BadParameters; message = e.Message; }
+		Check("debug_set_mnemonic with a BIP39 passphrase refused (Ruby has none)", withPassphrase, message);
+	}
+
 	// BIP85 child seeds from Ruby = the software derivation from the words (the CI firmware confirms by itself)
 	ruby.DebugSetMnemonic(TestMnemonic);
 	foreach (var (words, index) in new[] { (12, 0u), (12, 1u), (12, 7u), (24, 3u) })
