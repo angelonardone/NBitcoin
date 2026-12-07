@@ -29,7 +29,7 @@ namespace DistricutedCryptographyLib
 			TrezorException t when t.Cancelled => "Cancelled on the Trezor",
 			TrezorException t when t.Code == TrezorException.PinInvalid => "Wrong PIN on the Trezor",
 			TrezorException t when t.Code == TrezorException.NotInitialized => "This Trezor has no wallet: set it up in Trezor Suite first",
-			System.Net.Http.HttpRequestException => "The Trezor Bridge does not answer: open Trezor Suite (or the Bridge) and connect the Trezor",
+			System.Net.Http.HttpRequestException => "The Trezor Bridge does not answer: open Trezor Suite and connect the Trezor",
 			TaskCanceledException => "The Trezor did not answer in time",
 			_ => e.Message
 		};

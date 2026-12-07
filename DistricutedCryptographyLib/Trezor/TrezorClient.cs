@@ -206,7 +206,7 @@ namespace DistricutedCryptographyLib
 			deviceId = (deviceId ?? "").Trim();
 			var bridges = TrezorBridge.FindAll(bridgeUrls);
 			if (bridges.Count == 0)
-				throw new TrezorException(0, "No Trezor Bridge is running: open Trezor Suite (or install the Trezor Bridge) and connect the Trezor");
+				throw new TrezorException(0, "No Trezor Bridge is running: open Trezor Suite (it runs the Bridge, on 127.0.0.1:21328) and connect the Trezor");
 			var others = new List<string>();
 			foreach (var bridge in bridges)
 			{
