@@ -31,7 +31,7 @@ namespace DistricutedCryptographyLib
 		}
 
 		// ---------------------------------------------------------------------
-		// "Legacy Multisignature" — SegWit P2SH-P2WSH N-of-M, driven by the held group.
+		// "Multi Signature" (the former "Legacy Multisignature") — SegWit native P2WSH N-of-M, driven by the held group.
 		// Thin wrappers over LegacyMultiSig so GeneXus only deals with primitive params/returns
 		// (all complex crypto stays in the library). Call FromSDT() first to load the group.
 		// ---------------------------------------------------------------------

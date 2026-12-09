@@ -241,7 +241,7 @@ namespace DistricutedCryptographyLib
 
 		/// <summary>
 		/// The public side of the wallet (the Jade must be unlocked): {"success", "error", "fingerprint", "account"
-		/// (ExtKeyInfo JSON of the account of walletType), "bip48" (every wallet type: m/48'/c'/0'/1')}. Same shape as
+		/// (ExtKeyInfo JSON of the account of walletType), "bip48" (every wallet type: m/48'/c'/0'/2', native P2WSH since 2026-12-08)}. Same shape as
 		/// TrezorProcessor.GetPublicInfo.
 		/// </summary>
 		public string GetPublicInfo(string device, string networkType, string walletType)
@@ -256,7 +256,7 @@ namespace DistricutedCryptographyLib
 					var account = ExtPubKey.Parse(c.GetXpub(network, accountPath), network);
 					// 2026-11-27: the m/48' account (Legacy MultiSig) for EVERY wallet type (see TrezorProcessor.GetPublicInfo);
 					// the wallets of one Jade share it: LegacyMultiSig refuses two of them in one group
-					var bip48Path = new KeyPath($"48'/{(network.ChainName == ChainName.Mainnet ? 0 : 1)}'/0'/1'");
+					var bip48Path = new KeyPath($"48'/{(network.ChainName == ChainName.Mainnet ? 0 : 1)}'/0'/2'");
 					object? bip48 = RubyProcessor.PublicExtKeyInfo(ExtPubKey.Parse(c.GetXpub(network, bip48Path), network), "m/" + bip48Path, network);
 					return Ok(new
 					{

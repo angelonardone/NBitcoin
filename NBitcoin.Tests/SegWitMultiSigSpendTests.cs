@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 namespace NBitcoin.Tests
 {
 	/// <summary>
-	/// SegWitMultiSigGroup + SegWitMultiSigSpend: the HD P2SH-P2WSH k-of-n multisig ("Legacy Multisignature" of
+	/// SegWitMultiSigGroup + SegWitMultiSigSpend: the HD native P2WSH k-of-n multisig ("Legacy Multisignature" of
 	/// Distributed Cryptography) with pre-signed fee levels. The unit tests need no node; the last ones start a
 	/// RegTest Bitcoin Core from scratch and spend many k-of-n combinations on it.
 	/// </summary>
@@ -71,7 +71,7 @@ namespace NBitcoin.Tests
 					Assert.Equal(group.GetMultiSig(seq, isChange).Address, shuffled.GetMultiSig(seq, isChange).Address);
 			Assert.NotEqual(group.GetMultiSig(0, false).Address, group.GetMultiSig(1, false).Address);
 			Assert.NotEqual(group.GetMultiSig(0, false).Address, group.GetMultiSig(0, true).Address);
-			Assert.StartsWith("sh(wsh(sortedmulti(2,", group.GetDescriptor(false));
+			Assert.StartsWith("wsh(sortedmulti(2,", group.GetDescriptor(false));
 		}
 
 		[Fact]

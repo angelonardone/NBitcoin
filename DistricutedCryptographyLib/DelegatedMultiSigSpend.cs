@@ -134,6 +134,7 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		public static string CreateAddress(GroupSDT group, int sequence, bool isChange, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.CreateAddress(group, sequence, isChange, networkType); // P2WSH Delegated (2026-12-09)
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -160,6 +161,7 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		public static string GetDescriptor(GroupSDT group, bool isChange, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.GetDescriptor(group, isChange, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -188,6 +190,7 @@ namespace DistricutedCryptographyLib
 		public static string EstimateVsize(GroupSDT group, string utxosJson, string sendTo, string changeAddr,
 			bool sendAll, bool asOwner, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.EstimateVsize(group, utxosJson, sendTo, changeAddr, sendAll, asOwner, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -223,6 +226,7 @@ namespace DistricutedCryptographyLib
 		public static string BuildSpend(GroupSDT group, string utxosJson, string sendTo, string amountBtc,
 			string changeAddr, string feeBtc, string percentages, bool sendAll, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.BuildSpend(group, utxosJson, sendTo, amountBtc, changeAddr, feeBtc, percentages, sendAll, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -277,6 +281,7 @@ namespace DistricutedCryptographyLib
 		public static string SignSpend(GroupSDT group, string bundleJson, string receivingExtPrivKey,
 			string changeExtPrivKey, int finalPercent, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.SignSpend(group, bundleJson, receivingExtPrivKey, changeExtPrivKey, finalPercent, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -370,6 +375,7 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		public static string FinalizeSpend(GroupSDT group, string bundleJson, int percent, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.FinalizeSpend(group, bundleJson, percent, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -403,6 +409,7 @@ namespace DistricutedCryptographyLib
 		public static string DescribeSpend(GroupSDT group, string bundleJson, string myReceivingExtPubKey,
 			string myChangeExtPubKey, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.DescribeSpend(group, bundleJson, myReceivingExtPubKey, myChangeExtPubKey, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -455,6 +462,7 @@ namespace DistricutedCryptographyLib
 			string changeAddr, string feeBtc, bool sendAll, string receivingExtPrivKey, string changeExtPrivKey,
 			string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return LegacyMultiSig.OwnerSpend(group, utxosJson, sendTo, amountBtc, changeAddr, feeBtc, sendAll, receivingExtPrivKey, changeExtPrivKey, networkType);
 			try
 			{
 				if (IsOwnerless(group))
@@ -513,6 +521,7 @@ namespace DistricutedCryptographyLib
 			string changeAddr, string feeBtc, bool sendAll, string device, string receivingExtPubKey,
 			string changeExtPubKey, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return Err("A Delegated Multi Signature group can not be signed on Ruby yet: use a software wallet");
 			try
 			{
 				if (IsOwnerless(group))
@@ -611,6 +620,7 @@ namespace DistricutedCryptographyLib
 		public static string SignSpendWithRuby(GroupSDT group, string bundleJson, string device,
 			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return Err("A Delegated Multi Signature group can not be signed on Ruby yet: use a software wallet");
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -842,6 +852,7 @@ namespace DistricutedCryptographyLib
 		public static string RegisterGroupWithRuby(GroupSDT group, string device, string receivingExtPubKey,
 			string changeExtPubKey, string networkType)
 		{
+			if (LegacyMultiSig.HasOwner(group)) return Err("A Delegated Multi Signature group can not be signed on Ruby yet: use a software wallet");
 			try
 			{
 				var net = GetNetwork(networkType);

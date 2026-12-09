@@ -9,29 +9,42 @@ using NBitcoin.DataEncoders;
 namespace DistricutedCryptographyLib
 {
 	/// <summary>
-	/// "Legacy Multisignature" = traditional SegWit P2SH-P2WSH N-of-M multisig (OP_CHECKMULTISIG).
+	/// "Multi Signature" (the former "Legacy Multisignature") = SegWit native P2WSH N-of-M multisig
+	/// (OP_CHECKMULTISIG, BIP48 script type 2'). P2SH-P2WSH (script type 1') until 2026-12-08 (docs/segwit-default.md).
 	///
 	/// All crypto is done here, inside the library, driven entirely by the GroupSDT that GeneXus
 	/// hands over through GroupProcessor.FromSDT(). The participant set is the group owner plus every
 	/// Contact (the owner is a member too); each participant contributes a chain-level extended public
 	/// key — ExtPubKeyMultiSigReceiving for the receiving chain or ExtPubKeyMultiSigChange for the
-	/// change chain (BIP48: neuter(m/48'/coin'/account'/1'/0) and .../1 respectively) — and the
+	/// change chain (BIP48: neuter(m/48'/coin'/account'/2'/0) and .../1 respectively) — and the
 	/// threshold is GroupSDT.MinimumShares. Per call, every participant key is derived (non-hardened)
 	/// at the given HD <c>sequence</c> on the selected chain (<c>isChange</c>), so a fresh multisig
 	/// address can be produced for each index, exactly like the Delegated wallet does.
 	///
 	/// The public keys go into the script in lexicographic order (BIP67), so the address does not depend on
 	/// the order of the members and the group is the standard descriptor
-	/// <c>sh(wsh(sortedmulti(k, xpub/*, ...)))</c> (BIP383), which other wallets import: see GetDescriptor.
+	/// <c>wsh(sortedmulti(k, xpub/*, ...))</c> (BIP383), which other wallets import: see GetDescriptor.
 	///
 	/// Every method returns a JSON string (never throws toward GeneXus): on success
 	/// <c>{ "success": true, "error": "", ... }</c>, on failure <c>{ "success": false, "error": "..." }</c>.
 	/// Distributed signing uses PSBT (BIP174) as the interchange artifact: build once, each member
 	/// signs their own copy with their key, the copies are combined and finalized when the threshold
 	/// is reached.
+	///
+	/// 2026-12-09 (docs/segwit-default.md phase B): the P2WSH "Delegated Multi Signature" group
+	/// (<see cref="DelegatedGroupType"/>) uses this class too, reached through DelegatedProcessor
+	/// (DelegatedMultiSigSpend hands it over). There the owner is NOT a member: he spends alone
+	/// (<see cref="OwnerSpend"/>) or k of the contacts spend; script = miniscript or_d(pk(owner),multi(k,contacts)), keys =
+	/// chains 2 / 3 of each wallet's account (as the Taproot Delegated). Not signed on Ruby / Jade / Trezor yet.
 	/// </summary>
 	public static class LegacyMultiSig
 	{
+		/// <summary>GroupType of the P2WSH "Delegated Multi Signature" groups (Wallet.GroupType.DelegatedMultiSignatureSegWit).</summary>
+		public const short DelegatedGroupType = 35;
+
+		/// <summary>A group whose owner spends alone (P2WSH Delegated).</summary>
+		public static bool HasOwner(GroupSDT group) => group != null && group.GroupType == DelegatedGroupType;
+
 		private static readonly JsonSerializerOptions JsonIn = new JsonSerializerOptions
 		{
 			PropertyNameCaseInsensitive = true
@@ -42,7 +55,7 @@ namespace DistricutedCryptographyLib
 		// ---------------------------------------------------------------------
 
 		/// <summary>
-		/// Build the N-of-M SegWit (P2SH-P2WSH) address for the group at the given HD sequence on the
+		/// Build the N-of-M SegWit (native P2WSH) address for the group at the given HD sequence on the
 		/// receiving chain (<paramref name="isChange"/> = false) or the change chain (true).
 		/// </summary>
 		public static string CreateAddress(GroupSDT group, int sequence, bool isChange, string networkType)
@@ -50,7 +63,7 @@ namespace DistricutedCryptographyLib
 			try
 			{
 				var net = GetNetwork(networkType);
-				var ms = BuildMultiSig(group, sequence, isChange, net);
+				var ms = HasOwner(group) ? ToSegWitGroup(group, net, out _).GetMultiSig(sequence, isChange) : BuildMultiSig(group, sequence, isChange, net);
 				return JsonSerializer.Serialize(new
 				{
 					success = true,
@@ -61,6 +74,7 @@ namespace DistricutedCryptographyLib
 					witnessScript = ToHex(ms.MultisigScript),
 					k = ms.RequiredSignatures,
 					n = ms.SignerPubKeys.Count,
+					scripts = 1,
 					isChange,
 					sequence
 				});
@@ -78,11 +92,25 @@ namespace DistricutedCryptographyLib
 			try
 			{
 				var net = GetNetwork(networkType);
+				if (HasOwner(group))
+				{
+					// miniscript wsh(or_d(pk(owner/*),multi(k,members/*))), members in the fixed order of the script
+					var sg = ToSegWitGroup(group, net, out _);
+					return JsonSerializer.Serialize(new
+					{
+						success = true,
+						error = "",
+						descriptor = sg.GetDescriptor(isChange),
+						k = sg.RequiredSignatures,
+						n = sg.MemberCount,
+						isChange
+					});
+				}
 				var xpubs = ParticipantXpubs(group, isChange);
 				CheckParticipants(group, xpubs.Count, isChange ? "change" : "receiving");
 				var keys = xpubs.Select(xpub => ExtPubKey.Parse(xpub, net).ToString(net) + "/*");
 				var descriptor = NBitcoin.WalletPolicies.Miniscript.AddChecksum(
-					$"sh(wsh(sortedmulti({group.MinimumShares},{string.Join(",", keys)})))");
+					$"wsh(sortedmulti({group.MinimumShares},{string.Join(",", keys)}))");
 				return JsonSerializer.Serialize(new
 				{
 					success = true,
@@ -130,6 +158,92 @@ namespace DistricutedCryptographyLib
 			public int Version { get; set; } = 1;
 			public List<BundleInputDto> Inputs { get; set; } = new List<BundleInputDto>();
 			public List<BundleLevelDto> Levels { get; set; } = new List<BundleLevelDto>();
+		}
+
+		private static List<SegWitMultiSigUtxo> ParseCoins(SegWitMultiSigGroup sg, string utxosJson)
+		{
+			var utxos = JsonSerializer.Deserialize<List<SpendUtxoDto>>(utxosJson ?? "[]", JsonIn) ?? new List<SpendUtxoDto>();
+			if (utxos.Count == 0)
+				throw new Exception("No UTXOs provided");
+			var coins = new List<SegWitMultiSigUtxo>();
+			foreach (var u in utxos)
+			{
+				var address = (u.Address ?? "").Trim();
+				if (address.Length > 0 && address != sg.GetMultiSig(u.Sequence, u.IsChange).Address.ToString())
+					throw new Exception("Generated address and UTXO address don't match");
+				coins.Add(new SegWitMultiSigUtxo(new OutPoint(uint256.Parse(u.TxId.Trim()), (uint)u.Vout),
+					Money.Coins(ParseDec(u.AmountBtc)), u.Sequence, u.IsChange));
+			}
+			return coins;
+		}
+
+		/// <summary>
+		/// Virtual size of the signed spend, to calculate the fee before building it (same contract as
+		/// DelegatedMultiSigSpend.EstimateVsize): k signatures of the members, or with <paramref name="asOwner"/> the owner
+		/// alone. <paramref name="changeAddr"/> may be empty: an address of the group is assumed.
+		/// </summary>
+		public static string EstimateVsize(GroupSDT group, string utxosJson, string sendTo, string changeAddr,
+			bool sendAll, bool asOwner, string networkType)
+		{
+			try
+			{
+				var net = GetNetwork(networkType);
+				var sg = ToSegWitGroup(group, net, out _);
+				if (asOwner && !sg.HasOwner)
+					return Err($"A Multi Signature group has no owner: every payment needs {group.MinimumShares} signatures");
+				var coins = ParseCoins(sg, utxosJson);
+				var tx = net.CreateTransaction();
+				tx.Version = 2;
+				foreach (var c in coins)
+					tx.Inputs.Add(new TxIn(c.Outpoint) { Sequence = SegWitMultiSigSpend.InputSequence });
+				tx.Outputs.Add(Money.Zero, BitcoinAddress.Create(sendTo.Trim(), net));
+				if (!sendAll)
+				{
+					var changeScript = string.IsNullOrWhiteSpace(changeAddr)
+						? sg.GetMultiSig(coins[0].Sequence, coins[0].IsChange).Address.ScriptPubKey
+						: BitcoinAddress.Create(changeAddr.Trim(), net).ScriptPubKey;
+					tx.Outputs.Add(Money.Zero, changeScript);
+				}
+				var inputs = coins.Select(c => new SegWitMultiSigBundleInput { Sequence = c.Sequence, IsChange = c.IsChange }).ToList();
+				return JsonSerializer.Serialize(new { success = true, error = "", vsize = SegWitMultiSigSpend.EstimateVsize(sg, inputs, tx, asOwner) });
+			}
+			catch (Exception e) { return Err(e); }
+		}
+
+		/// <summary>
+		/// The OWNER of a P2WSH Delegated group spends alone: build, sign and finalize in one call (one fee, no levels;
+		/// same contract as DelegatedMultiSigSpend.OwnerSpend). <paramref name="receivingExtPrivKey"/> /
+		/// <paramref name="changeExtPrivKey"/> are the owner's chain-level extended private keys.
+		/// </summary>
+		public static string OwnerSpend(GroupSDT group, string utxosJson, string sendTo, string amountBtc,
+			string changeAddr, string feeBtc, bool sendAll, string receivingExtPrivKey, string changeExtPrivKey,
+			string networkType)
+		{
+			try
+			{
+				var net = GetNetwork(networkType);
+				var sg = ToSegWitGroup(group, net, out _);
+				if (!sg.HasOwner)
+					return Err($"A Multi Signature group has no owner: every payment needs {group.MinimumShares} signatures");
+				var coins = ParseCoins(sg, utxosJson);
+				var receiving = string.IsNullOrWhiteSpace(receivingExtPrivKey) ? null : ExtKey.Parse(receivingExtPrivKey.Trim(), net);
+				var change = string.IsNullOrWhiteSpace(changeExtPrivKey) ? null : ExtKey.Parse(changeExtPrivKey.Trim(), net);
+				var tx = SegWitMultiSigSpend.OwnerSpend(sg, coins, BitcoinAddress.Create(sendTo.Trim(), net),
+					sendAll ? null : Money.Coins(ParseDec(amountBtc)), sendAll,
+					sendAll ? null : BitcoinAddress.Create((changeAddr ?? "").Trim(), net),
+					Money.Coins(ParseDec(feeBtc)), receiving, change);
+				var totalIn = coins.Select(c => c.Amount).Sum();
+				return JsonSerializer.Serialize(new
+				{
+					success = true,
+					error = "",
+					txHex = tx.ToHex(),
+					txId = tx.GetHash().ToString(),
+					feeBtc = (totalIn - tx.Outputs.Select(o => o.Value).Sum()).ToDecimal(MoneyUnit.BTC),
+					vsize = tx.GetVirtualSize()
+				});
+			}
+			catch (Exception e) { return Err(e); }
 		}
 
 		/// <summary>
@@ -221,7 +335,7 @@ namespace DistricutedCryptographyLib
 		/// <summary>
 		/// Same as <see cref="SignSpend"/> for a member whose keys live on Ruby (docs/ruby-wallet.md): the library only
 		/// has the member's chain-level extended PUBLIC keys (the ones it gave the group) and Ruby signs each fee level
-		/// after the user checks it on its screen (one confirmation per level). Ruby's own m/48'/coin'/0'/1' must give
+		/// after the user checks it on its screen (one confirmation per level). Ruby's own m/48'/coin'/0'/2' must give
 		/// those two keys, so a Ruby holding another wallet is refused before anything is shown.
 		/// Declined on Ruby -> {"success": false, "error": "The payment was declined on Ruby"}.
 		/// </summary>
@@ -244,6 +358,8 @@ namespace DistricutedCryptographyLib
 			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, bool official)
 		{
 			var deviceName = official ? "the Jade" : "Ruby";
+			if (HasOwner(group))
+				return Err($"A Delegated Multi Signature group can not be signed on {deviceName} yet: use a software wallet");
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -252,7 +368,7 @@ namespace DistricutedCryptographyLib
 				var receiving = ExtPubKey.Parse((receivingExtPubKey ?? "").Trim(), net);
 				var change = ExtPubKey.Parse((changeExtPubKey ?? "").Trim(), net);
 				var coin = net.ChainName == ChainName.Mainnet ? "0'" : "1'";
-				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/1'");
+				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/2'");
 				var accounts = MemberAccounts(group, sg, net);
 				Func<Func<RubyClient, SegWitMultiSigSpendInfo>, SegWitMultiSigSpendInfo> withClient = official
 					? action => JadeProcessor.WithJade(device, action)
@@ -274,7 +390,7 @@ namespace DistricutedCryptographyLib
 								? (fingerprint, accountPath, a.Xpub.ToString(net))
 								: (a.Fingerprint, a.Path, a.Xpub.ToString(net)))
 							.OrderBy(s => s.Item3, StringComparer.Ordinal).ToList();
-						c.RegisterMultisig(net, RegistrationName(group, sg), "sh(wsh(multi(k)))", true, group.MinimumShares, signers);
+						c.RegisterMultisig(net, RegistrationName(group, sg), "wsh(multi(k))", true, group.MinimumShares, signers);
 						registered = true;
 					}
 					return SignExternal(sg, bundle, receiving, change, new RootedKeyPath(fingerprint, accountPath), finalPercent,
@@ -330,17 +446,19 @@ namespace DistricutedCryptographyLib
 		/// Same as <see cref="SignSpendWithRuby"/> for a member whose keys live on a Trezor (2026-11-25,
 		/// docs/trezor-wallet.md): the library has only the member's chain-level extended PUBLIC keys; the Trezor
 		/// signs each fee level (one confirmation per level: the Trezor has no "fee options") after the user checks it.
-		/// Each coin goes to the Trezor as a P2SH-P2WSH multisig input (SPENDP2SHWITNESS with every member's key,
+		/// Each coin goes to the Trezor as a native P2WSH multisig input (SPENDWITNESS with every member's key,
 		/// sorted, BIP67) with the WHOLE transaction that created it: <paramref name="prevTxsJson"/> = ["hex", ...]
 		/// (any order). The change goes with the same multisig keys, so the Trezor recognises it as the group's own
 		/// and does not show it - when every member gave his account key (groups made after 2026-11-13: the account
 		/// keys are the nodes, the same for both chains); otherwise the Trezor may show the change as one more output.
-		/// The Trezor's m/48'/coin'/0'/1' must give the member's two keys, else nothing is shown on it.
+		/// The Trezor's m/48'/coin'/0'/2' must give the member's two keys, else nothing is shown on it.
 		/// Declined on the Trezor -> {"success": false, "error": "The payment was declined on the Trezor"}.
 		/// </summary>
 		public static string SignSpendWithTrezor(GroupSDT group, string bundleJson, string device,
 			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson)
 		{
+			if (HasOwner(group))
+				return Err("A Delegated Multi Signature group can not be signed on the Trezor yet: use a software wallet");
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -358,7 +476,7 @@ namespace DistricutedCryptographyLib
 					prevTxs[tx.GetHash()] = tx;
 				}
 				var coin = net.ChainName == ChainName.Mainnet ? "0'" : "1'";
-				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/1'");
+				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/2'");
 				var accounts = MemberAccounts(group, sg, net);
 
 				// the keys of a coin / of the change for the Trezor: the account keys of every member (the same nodes on
@@ -369,7 +487,7 @@ namespace DistricutedCryptographyLib
 
 				var info = TrezorProcessor.WithClient(device, c =>
 				{
-					var (account, fingerprint) = c.GetPublicKey(accountPath, net, TrezorScript.SegwitP2SH);
+					var (account, fingerprint) = c.GetPublicKey(accountPath, net, TrezorScript.Segwit);
 					if (account.Derive(0).GetPublicKey() != receiving.GetPublicKey() || account.Derive(1).GetPublicKey() != change.GetPublicKey())
 						throw new InvalidOperationException("This Trezor does not hold the keys of this group member");
 					return SignExternal(sg, bundle, receiving, change, new RootedKeyPath(fingerprint, accountPath), finalPercent,
@@ -409,7 +527,7 @@ namespace DistricutedCryptographyLib
 										? new TrezorSignOutput { ChangePath = accountPath.Derive(1).Derive((uint)changeSeq), Multisig = Multisig(true, changeSeq), Amount = o.Value }
 										: new TrezorSignOutput { Address = o.ScriptPubKey.GetDestinationAddress(net)?.ToString() ?? throw new InvalidOperationException("An output without address"), Amount = o.Value });
 								}
-								var signatures = c.SignTxSignatures(net, TrezorScript.SegwitP2SH, inputs, outputs, (uint)tx.Version, tx.LockTime.Value);
+								var signatures = c.SignTxSignatures(net, TrezorScript.Segwit, inputs, outputs, (uint)tx.Version, tx.LockTime.Value);
 								var signed = request.Clone();
 								for (int i = 0; i < inputs.Count; i++)
 									signed.Inputs[i].PartialSigs[pubKeys[i]] = new TransactionSignature(new NBitcoin.Crypto.ECDSASignature(signatures[i]), SigHash.All);
@@ -481,7 +599,7 @@ namespace DistricutedCryptographyLib
 		}
 
 		/// <summary>
-		/// The BIP48 account key of every member ("[fingerprint/48'/coin'/0'/1']xpub", ExtPubKeyMultiSigAccount), in the
+		/// The BIP48 account key of every member ("[fingerprint/48'/coin'/0'/2']xpub", ExtPubKeyMultiSigAccount), in the
 		/// order of the group, each checked against the two chain keys the member gave the group (account/0 and /1).
 		/// Null when a member has none (groups made before 2026-11-13): then nothing is registered on Ruby.
 		/// </summary>
@@ -556,7 +674,7 @@ namespace DistricutedCryptographyLib
 		/// One member signs on an external signer that holds the keys (Ruby): the same checks and the same result as
 		/// SegWitMultiSigSpend.Sign, but only the member's chain-level extended PUBLIC keys are here. Each PSBT gets,
 		/// on every input, the BIP32 path of the member's key (<paramref name="memberAccount"/> = master fingerprint +
-		/// m/48'/coin'/account'/1', then chain/sequence) and goes to <paramref name="signer"/>, which must return it
+		/// m/48'/coin'/account'/2', then chain/sequence) and goes to <paramref name="signer"/>, which must return it
 		/// with the member's signature on every input and the same transaction. Every signature is verified here.
 		/// <paramref name="signer"/> gets the PSBT of every fee level that is signed (in the order of the bundle) and
 		/// returns them signed, in the same order.
@@ -723,19 +841,27 @@ namespace DistricutedCryptographyLib
 				change.Add(ExtPubKey.Parse(c!.Trim(), net));
 				found.Add(name);
 			}
-			Add(group.ExtPubKeyMultiSigReceiving, group.ExtPubKeyMultiSigChange, "");
+			var owner = HasOwner(group);
+			if (!owner)
+				Add(group.ExtPubKeyMultiSigReceiving, group.ExtPubKeyMultiSigChange, "");
 			if (group.Contact != null)
 				foreach (var c in group.Contact)
 					if (c != null)
 						Add(c.ExtPubKeyMultiSigReceiving, c.ExtPubKeyMultiSigChange, (c.ContactUserName ?? "").Trim());
 			CheckParticipants(group, receiving.Count, "receiving");
 			names = found;
-			return new SegWitMultiSigGroup(receiving, change, group.MinimumShares, net);
+			if (!owner)
+				return new SegWitMultiSigGroup(receiving, change, group.MinimumShares, net);
+			// Delegated: the owner spends alone and is not one of the members
+			if (string.IsNullOrWhiteSpace(group.ExtPubKeyMultiSigReceiving) || string.IsNullOrWhiteSpace(group.ExtPubKeyMultiSigChange))
+				throw new Exception("The owner's extended public keys of the group are missing");
+			return new SegWitMultiSigGroup(ExtPubKey.Parse(group.ExtPubKeyMultiSigReceiving.Trim(), net),
+				ExtPubKey.Parse(group.ExtPubKeyMultiSigChange.Trim(), net), receiving, change, group.MinimumShares, net);
 		}
 
-		// txId: the id of the signed transaction of the level, only when the bundle is complete (the scriptSig of a
-		// P2SH-P2WSH input is part of the id): the payment finished, its first level was sent and a higher one is a
-		// pre-signed bump that any member can send.
+		// txId: the id of the signed transaction of the level, only when the bundle is complete (native P2WSH since
+		// 2026-12-08: the id no longer changes with the signatures, but it is only shown for a finished payment): its
+		// first level was sent and a higher one is a pre-signed bump that any member can send.
 		private static object[] DescribeLevels(SegWitMultiSigBundle bundle, SegWitMultiSigSpendInfo info, SegWitMultiSigGroup? sg = null)
 		{
 			var result = new List<object>();
@@ -794,13 +920,18 @@ namespace DistricutedCryptographyLib
 
 		private static void CheckParticipants(GroupSDT group, int count, string chain)
 		{
+			var owner = HasOwner(group);
 			if (count < 2)
-				throw new Exception($"At least 2 participants (owner + contacts) with a {chain} extended public key are required");
+				throw new Exception(owner
+					? $"At least 2 members with a {chain} extended public key are required"
+					: $"At least 2 participants (owner + contacts) with a {chain} extended public key are required");
 
-			// OP_CHECKMULTISIG / P2SH-P2WSH hard cap: an N-of-M multisig supports at most 16 signers
+			// OP_CHECKMULTISIG hard cap as we encode n (OP_16): an N-of-M multisig supports at most 16 signers
 			// (OP_16). Reject early with a clear message instead of letting NBitcoin throw deep down.
 			if (count > 16)
-				throw new Exception($"Too many participants ({count}); a Legacy SegWit P2SH-P2WSH multisig supports at most 16 (owner + contacts)");
+				throw new Exception(owner
+					? $"Too many members ({count}); a Delegated Multi Signature group supports at most 16 members (besides the owner)"
+					: $"Too many participants ({count}); a Multi Signature (P2WSH) group supports at most 16 (owner + contacts)");
 
 			int k = group.MinimumShares;
 			if (k <= 0 || k > count)
@@ -809,7 +940,7 @@ namespace DistricutedCryptographyLib
 			CheckDistinctParticipants(group);
 		}
 
-		// 2026-11-27: every participant must bring keys of its own. The m/48'/c'/0'/1' account does not depend on the
+		// 2026-11-27: every participant must bring keys of its own. The m/48'/c'/0'/2' account does not depend on the
 		// wallet type, so the BIP44 / 49 / 84 / 86 wallets of one Trezor or Jade (or two wallets restored from the same
 		// words) have the SAME Legacy keys. Two of them in one group would let one device give two of the K signatures.
 		// Refused here, before any address, descriptor, payment or signature of the group is made.

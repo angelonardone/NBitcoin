@@ -158,7 +158,7 @@ namespace DistricutedCryptographyLib
 		/// <summary>
 		/// The public side of the wallet (asks the PIN on the Trezor if it is locked): {"success", "error", "fingerprint"
 		/// (master), "account" (ExtKeyInfo JSON of the account of walletType, public fields only), "bip48" (every wallet type:
-		/// ExtKeyInfo JSON of m/48'/c'/0'/1', for the Legacy MultiSig groups)}. Same shape as RubyProcessor.GetPublicInfo.
+		/// ExtKeyInfo JSON of m/48'/c'/0'/2', for the Multi Signature (P2WSH) groups)}. Same shape as RubyProcessor.GetPublicInfo.
 		/// </summary>
 		public string GetPublicInfo(string device, string networkType, string walletType)
 		{
@@ -173,8 +173,8 @@ namespace DistricutedCryptographyLib
 					// 2026-11-27: the m/48' account (Legacy MultiSig) for EVERY wallet type: it does not depend on the
 					// account type (BIP48 is its own purpose), and a Trezor wallet of any type goes on line since
 					// 2026-11-26. The wallets of one Trezor share it: LegacyMultiSig refuses two of them in one group.
-					var bip48Path = new KeyPath($"48'/{(network.ChainName == ChainName.Mainnet ? 0 : 1)}'/0'/1'");
-					var (key48, _) = c.GetPublicKey(bip48Path, network, TrezorScript.SegwitP2SH);
+					var bip48Path = new KeyPath($"48'/{(network.ChainName == ChainName.Mainnet ? 0 : 1)}'/0'/2'");
+					var (key48, _) = c.GetPublicKey(bip48Path, network, TrezorScript.Segwit);
 					object? bip48 = RubyProcessor.PublicExtKeyInfo(key48, "m/" + bip48Path, network);
 					return Ok(new
 					{

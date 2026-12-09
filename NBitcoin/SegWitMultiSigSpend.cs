@@ -5,22 +5,35 @@ using System.Linq;
 namespace NBitcoin
 {
 	/// <summary>
-	/// An HD k-of-n SegWit P2SH-P2WSH multisig (OP_CHECKMULTISIG, at most 16 members), the wallet behind the
-	/// "Legacy Multisignature" group of Distributed Cryptography. Every member gives two chain-level extended
-	/// public keys (receiving and change, BIP48 <c>m/48'/coin'/account'/1'/0</c> and <c>/1</c>); the address
+	/// An HD k-of-n SegWit native P2WSH multisig (OP_CHECKMULTISIG, at most 16 members), the wallet behind the
+	/// "Multi Signature" group of Distributed Cryptography (the former "Legacy Multisignature", P2SH-P2WSH until
+	/// 2026-12-08). Every member gives two chain-level extended
+	/// public keys (receiving and change, BIP48 <c>m/48'/coin'/account'/2'/0</c> and <c>/1</c>); the address
 	/// number <c>sequence</c> of a chain uses the child <c>sequence</c> of every member's key, sorted in
 	/// lexicographic order (BIP67), so it is the standard descriptor
-	/// <c>sh(wsh(sortedmulti(k, xpub/*, ...)))</c> (BIP383) and does not depend on the order of the members.
+	/// <c>wsh(sortedmulti(k, xpub/*, ...))</c> (BIP383) and does not depend on the order of the members.
+	///
+	/// With an OWNER (2026-12-09, "Delegated Multi Signature" in P2WSH, docs/segwit-default.md phase B) the owner is not a
+	/// member: he spends alone, or k of the members spend. The script is the miniscript
+	/// <c>or_d(pk(owner),multi(k,members))</c>; miniscript has no sortedmulti, so the members go in a FIXED order, the
+	/// order of their chain-level extended public keys (serialized, hex), the same at every address: the group is the
+	/// descriptor <c>wsh(or_d(pk(owner/*),multi(k,xpub/*,...)))</c> whatever the order the members are given in.
 	/// </summary>
 	public class SegWitMultiSigGroup
 	{
 		private readonly List<ExtPubKey> _receiving;
 		private readonly List<ExtPubKey> _change;
+		private readonly ExtPubKey _ownerReceiving;
+		private readonly ExtPubKey _ownerChange;
+		private readonly List<int> _receivingOrder;
+		private readonly List<int> _changeOrder;
 		private readonly Dictionary<string, SegWitMultiSig> _cache = new Dictionary<string, SegWitMultiSig>();
 
 		public int RequiredSignatures { get; }
 		public int MemberCount => _receiving.Count;
 		public Network Network { get; }
+		/// <summary>True when an owner spends alone (Delegated); the owner is not one of the members.</summary>
+		public bool HasOwner => _ownerReceiving != null;
 
 		/// <param name="receivingXpubs">the receiving-chain extended public key of each member</param>
 		/// <param name="changeXpubs">the change-chain extended public key of each member, in the same member order</param>
@@ -32,10 +45,41 @@ namespace NBitcoin
 			if (_receiving.Count != _change.Count)
 				throw new ArgumentException("Every member needs a receiving and a change extended public key");
 			if (_receiving.Count < 2 || _receiving.Count > 16)
-				throw new ArgumentException("A P2SH-P2WSH multisig has from 2 to 16 members");
+				throw new ArgumentException("A P2WSH multisig has from 2 to 16 members");
 			if (requiredSignatures < 1 || requiredSignatures > _receiving.Count)
 				throw new ArgumentException("Invalid number of required signatures");
 			RequiredSignatures = requiredSignatures;
+		}
+
+		/// <summary>
+		/// A group with an owner who spends alone (<paramref name="ownerReceiving"/> / <paramref name="ownerChange"/>, his
+		/// chain-level extended public keys) and k-of-n members (the owner is not one of them).
+		/// </summary>
+		public SegWitMultiSigGroup(ExtPubKey ownerReceiving, ExtPubKey ownerChange, IEnumerable<ExtPubKey> receivingXpubs,
+			IEnumerable<ExtPubKey> changeXpubs, int requiredSignatures, Network network)
+			: this(receivingXpubs, changeXpubs, requiredSignatures, network)
+		{
+			_ownerReceiving = ownerReceiving ?? throw new ArgumentNullException(nameof(ownerReceiving));
+			_ownerChange = ownerChange ?? throw new ArgumentNullException(nameof(ownerChange));
+			var all = _receiving.Concat(_change).Append(_ownerReceiving).Append(_ownerChange).Select(x => x.ToString(Network)).ToList();
+			if (all.Distinct().Count() != all.Count)
+				throw new ArgumentException("Two participants of the group have the same key");
+			_receivingOrder = FixedOrder(_receiving);
+			_changeOrder = FixedOrder(_change);
+		}
+
+		// member indexes in the order of their extended public keys (hex of the serialized key), the order in the script
+		private static List<int> FixedOrder(List<ExtPubKey> xpubs) =>
+			Enumerable.Range(0, xpubs.Count).OrderBy(i => DataEncoders.Encoders.Hex.EncodeData(xpubs[i].ToBytes()), StringComparer.Ordinal).ToList();
+
+		/// <summary>The owner's public key at an address, or null when the group has no owner.</summary>
+		public PubKey OwnerPubKey(int sequence, bool isChange)
+		{
+			if (!HasOwner)
+				return null;
+			if (sequence < 0)
+				throw new ArgumentException("The address sequence can not be negative");
+			return (isChange ? _ownerChange : _ownerReceiving).Derive((uint)sequence).PubKey;
 		}
 
 		/// <summary>The public key of a member at an address (child <paramref name="sequence"/> of its chain key).</summary>
@@ -52,11 +96,19 @@ namespace NBitcoin
 			var cacheKey = (isChange ? "1/" : "0/") + sequence;
 			if (!_cache.TryGetValue(cacheKey, out var ms))
 			{
-				var keys = Enumerable.Range(0, MemberCount)
-					.Select(m => MemberPubKey(m, sequence, isChange))
-					.OrderBy(k => k.ToHex(), StringComparer.Ordinal)
-					.ToList();
-				ms = new SegWitMultiSig(keys, RequiredSignatures, Network);
+				if (HasOwner)
+				{
+					var members = (isChange ? _changeOrder : _receivingOrder).Select(m => MemberPubKey(m, sequence, isChange)).ToList();
+					ms = new SegWitMultiSig(OwnerPubKey(sequence, isChange), members, RequiredSignatures, Network);
+				}
+				else
+				{
+					var keys = Enumerable.Range(0, MemberCount)
+						.Select(m => MemberPubKey(m, sequence, isChange))
+						.OrderBy(k => k.ToHex(), StringComparer.Ordinal)
+						.ToList();
+					ms = new SegWitMultiSig(keys, RequiredSignatures, Network);
+				}
 				_cache[cacheKey] = ms;
 			}
 			return ms;
@@ -71,11 +123,21 @@ namespace NBitcoin
 			return -1;
 		}
 
-		/// <summary>The ranged descriptor of one chain, with its checksum (BIP383 sortedmulti inside sh(wsh())).</summary>
+		/// <summary>
+		/// The ranged descriptor of one chain, with its checksum: BIP383 sortedmulti inside wsh(), or with an owner the
+		/// miniscript <c>wsh(or_d(pk(owner/*),multi(k,members/*)))</c>, members in the fixed order of the script.
+		/// </summary>
 		public string GetDescriptor(bool isChange)
 		{
-			var keys = (isChange ? _change : _receiving).Select(x => x.ToString(Network) + "/*");
-			return WalletPolicies.Miniscript.AddChecksum($"sh(wsh(sortedmulti({RequiredSignatures},{string.Join(",", keys)})))");
+			var xpubs = isChange ? _change : _receiving;
+			if (HasOwner)
+			{
+				var members = (isChange ? _changeOrder : _receivingOrder).Select(m => xpubs[m].ToString(Network) + "/*");
+				var owner = (isChange ? _ownerChange : _ownerReceiving).ToString(Network) + "/*";
+				return WalletPolicies.Miniscript.AddChecksum($"wsh(or_d(pk({owner}),multi({RequiredSignatures},{string.Join(",", members)})))");
+			}
+			var keys = xpubs.Select(x => x.ToString(Network) + "/*");
+			return WalletPolicies.Miniscript.AddChecksum($"wsh(sortedmulti({RequiredSignatures},{string.Join(",", keys)}))");
 		}
 	}
 
@@ -181,21 +243,37 @@ namespace NBitcoin
 		}
 
 		/// <summary>
-		/// The virtual size of <paramref name="tx"/> once every input has its k signatures: the redeem script in the
-		/// scriptSig, and in the witness the dummy element, k signatures of the largest size (73 bytes) and the witness
+		/// The virtual size of <paramref name="tx"/> once every input has its k signatures: an empty scriptSig (native
+		/// P2WSH), and in the witness the dummy element, k signatures of the largest size (73 bytes) and the witness
 		/// script of its address.
 		/// </summary>
-		public static int EstimateVsize(SegWitMultiSigGroup group, IList<SegWitMultiSigBundleInput> inputs, Transaction tx)
+		public static int EstimateVsize(SegWitMultiSigGroup group, IList<SegWitMultiSigBundleInput> inputs, Transaction tx) =>
+			EstimateVsize(group, inputs, tx, false);
+
+		/// <summary>
+		/// The virtual size once signed by the members (k signatures, with an owner also his empty signature) or, with
+		/// <paramref name="asOwner"/>, by the owner alone (one signature and the script).
+		/// </summary>
+		public static int EstimateVsize(SegWitMultiSigGroup group, IList<SegWitMultiSigBundleInput> inputs, Transaction tx, bool asOwner)
 		{
 			if (group == null) throw new ArgumentNullException(nameof(group));
+			if (asOwner && !group.HasOwner) throw new ArgumentException("This group has no owner");
 			var sized = tx.Clone();
 			for (int i = 0; i < sized.Inputs.Count && i < inputs.Count; i++)
 			{
 				var ms = group.GetMultiSig(inputs[i].Sequence, inputs[i].IsChange);
-				sized.Inputs[i].ScriptSig = new Script(Op.GetPushOp(ms.P2WSH.ToBytes()));
-				var items = new List<byte[]> { new byte[0] };
-				for (int s = 0; s < group.RequiredSignatures; s++)
+				sized.Inputs[i].ScriptSig = Script.Empty; // native P2WSH: empty scriptSig
+				var items = new List<byte[]>();
+				if (asOwner)
 					items.Add(new byte[73]);
+				else
+				{
+					items.Add(new byte[0]);
+					for (int s = 0; s < group.RequiredSignatures; s++)
+						items.Add(new byte[73]);
+					if (group.HasOwner)
+						items.Add(new byte[0]);
+				}
 				items.Add(ms.MultisigScript.ToBytes());
 				sized.Inputs[i].WitScript = new WitScript(items.ToArray());
 			}
@@ -260,7 +338,6 @@ namespace NBitcoin
 					var ms = group.GetMultiSig(utxos[i].Sequence, utxos[i].IsChange);
 					psbt.Inputs[i].WitnessUtxo = new TxOut(utxos[i].Amount, ms.Address.ScriptPubKey);
 					psbt.Inputs[i].WitnessScript = ms.MultisigScript;
-					psbt.Inputs[i].RedeemScript = ms.P2WSH;
 				}
 				bundle.Levels.Add(new SegWitMultiSigFeeLevel { Percent = percent, Psbt = psbt });
 			}
@@ -407,6 +484,8 @@ namespace NBitcoin
 					var members = new HashSet<int>();
 					foreach (var sig in psbt.Inputs[i].PartialSigs)
 					{
+						if (group.HasOwner && sig.Key == group.OwnerPubKey(bundle.Inputs[i].Sequence, bundle.Inputs[i].IsChange))
+							throw new ArgumentException("The owner of the group does not sign with the members: he spends alone");
 						var member = group.MemberOf(sig.Key, bundle.Inputs[i].Sequence, bundle.Inputs[i].IsChange);
 						if (member < 0)
 							throw new ArgumentException($"Input {i} has a signature of somebody who is not a member");
@@ -447,6 +526,8 @@ namespace NBitcoin
 				if (chainKey == null)
 					throw new ArgumentException($"The {(input.IsChange ? "change" : "receiving")} signing key is missing");
 				var key = chainKey.Derive((uint)input.Sequence).PrivateKey;
+				if (group.HasOwner && key.PubKey == group.OwnerPubKey(input.Sequence, input.IsChange))
+					throw new ArgumentException("The owner of the group does not sign with the members: he spends alone");
 				var m = group.MemberOf(key.PubKey, input.Sequence, input.IsChange);
 				if (m < 0)
 					throw new ArgumentException("The signing key does not belong to a member of this group");
@@ -472,8 +553,31 @@ namespace NBitcoin
 
 			foreach (var level in bundle.Levels)
 				for (int i = 0; i < bundle.Inputs.Count; i++)
-					level.Psbt.Inputs[i].Sign(keys[i]);
+				{
+					if (group.HasOwner)
+						SignWitnessV0(level.Psbt, i, keys[i]); // or_d script: not a template the PSBT signer knows
+					else
+						level.Psbt.Inputs[i].Sign(keys[i]);
+				}
 			return Check(group, bundle);
+		}
+
+		/// <summary>
+		/// A SIGHASH_ALL witness v0 signature (BIP143) of input <paramref name="index"/> over its witness script, kept
+		/// among the partial signatures of the PSBT.
+		/// </summary>
+		public static TransactionSignature SignWitnessV0(PSBT psbt, int index, Key key)
+		{
+			var input = psbt.Inputs[index];
+			if (input.WitnessUtxo == null || input.WitnessScript == null)
+				throw new ArgumentException($"Input {index} has no amount or no script");
+			var tx = psbt.GetGlobalTransaction();
+			var spent = psbt.Inputs.Select(i => i.WitnessUtxo).ToArray();
+			var hash = tx.GetSignatureHash(input.WitnessScript, index, SigHash.All, input.WitnessUtxo, HashVersion.WitnessV0,
+				tx.PrecomputeTransactionData(spent));
+			var signature = key.Sign(hash, new SigningOptions(SigHash.All));
+			input.PartialSigs[key.PubKey] = signature;
+			return signature;
 		}
 
 		/// <summary>The levels from <paramref name="index"/> on (the chosen one and the higher ones, which are pre-signed bumps).</summary>
@@ -489,9 +593,36 @@ namespace NBitcoin
 			var level = bundle.Levels.FirstOrDefault(l => l.Percent == percent)
 				?? throw new ArgumentException($"This payment has no +{percent} % fee option");
 			var psbt = level.Psbt.Clone();
-			psbt.Finalize();
-			var tx = psbt.ExtractTransaction();
-			var spent = psbt.Inputs.Select(i => i.WitnessUtxo).ToArray();
+			Transaction tx;
+			if (group.HasOwner)
+			{
+				// [<dummy>, member signatures in the order of their keys in the script, <empty owner signature>, script]
+				tx = psbt.GetGlobalTransaction();
+				for (int i = 0; i < tx.Inputs.Count; i++)
+				{
+					var ms = group.GetMultiSig(bundle.Inputs[i].Sequence, bundle.Inputs[i].IsChange);
+					var items = new List<byte[]> { new byte[0] };
+					foreach (var pubKey in ms.SignerPubKeys)
+						if (psbt.Inputs[i].PartialSigs.TryGetValue(pubKey, out var sig) && items.Count <= group.RequiredSignatures)
+							items.Add(sig.ToBytes());
+					items.Add(new byte[0]);
+					items.Add(ms.MultisigScript.ToBytes());
+					tx.Inputs[i].ScriptSig = Script.Empty;
+					tx.Inputs[i].WitScript = new WitScript(items.ToArray());
+				}
+			}
+			else
+			{
+				psbt.Finalize();
+				tx = psbt.ExtractTransaction();
+			}
+			Validate(tx, psbt.Inputs.Select(i => i.WitnessUtxo).ToArray());
+			return tx;
+		}
+
+		/// <summary>Every input checked by the script interpreter against the coin it spends.</summary>
+		public static void Validate(Transaction tx, TxOut[] spent)
+		{
 			var validator = tx.CreateValidator(spent);
 			for (int i = 0; i < tx.Inputs.Count; i++)
 			{
@@ -499,6 +630,48 @@ namespace NBitcoin
 				if (result.Error != null)
 					throw new InvalidOperationException($"The signed transaction is not valid (input {i}): {result.Error}");
 			}
+		}
+
+		/// <summary>
+		/// The OWNER of a group with an owner spends alone: build, sign and finalize in one call (one fee, no levels,
+		/// RBF signalled). <paramref name="receivingKey"/> / <paramref name="changeKey"/> are the owner's chain-level
+		/// extended private keys. Witness of every input: <c>[signature, script]</c>; checked by the script interpreter.
+		/// </summary>
+		public static Transaction OwnerSpend(SegWitMultiSigGroup group, IList<SegWitMultiSigUtxo> utxos,
+			BitcoinAddress destination, Money amount, bool sendAll, BitcoinAddress change, Money fee,
+			ExtKey receivingKey, ExtKey changeKey)
+		{
+			if (group == null) throw new ArgumentNullException(nameof(group));
+			if (!group.HasOwner) throw new ArgumentException("This group has no owner: every payment needs the signatures of the members");
+			if (utxos == null || utxos.Count == 0) throw new ArgumentException("No coins to spend");
+			if (destination == null) throw new ArgumentNullException(nameof(destination));
+			if (fee == null || fee <= Money.Zero) throw new ArgumentException("The fee must be greater than zero");
+			if (!sendAll && change == null) throw new ArgumentNullException(nameof(change));
+
+			var tx = BuildTransaction(group.Network, utxos, destination, amount, sendAll, change, fee, "the fee");
+			var psbt = PSBT.FromTransaction(tx, group.Network);
+			var keys = new List<Key>();
+			for (int i = 0; i < utxos.Count; i++)
+			{
+				var ms = group.GetMultiSig(utxos[i].Sequence, utxos[i].IsChange);
+				psbt.Inputs[i].WitnessUtxo = new TxOut(utxos[i].Amount, ms.Address.ScriptPubKey);
+				psbt.Inputs[i].WitnessScript = ms.MultisigScript;
+				var chainKey = utxos[i].IsChange ? changeKey : receivingKey;
+				if (chainKey == null)
+					throw new ArgumentException($"The {(utxos[i].IsChange ? "change" : "receiving")} signing key is missing");
+				var key = chainKey.Derive((uint)utxos[i].Sequence).PrivateKey;
+				if (key.PubKey != ms.OwnerPubKey)
+					throw new ArgumentException("The signing key is not the key of the owner of this group");
+				keys.Add(key);
+			}
+			for (int i = 0; i < utxos.Count; i++)
+			{
+				var signature = SignWitnessV0(psbt, i, keys[i]);
+				var ms = group.GetMultiSig(utxos[i].Sequence, utxos[i].IsChange);
+				tx.Inputs[i].ScriptSig = Script.Empty;
+				tx.Inputs[i].WitScript = new WitScript(new[] { signature.ToBytes(), ms.MultisigScript.ToBytes() });
+			}
+			Validate(tx, psbt.Inputs.Select(i => i.WitnessUtxo).ToArray());
 			return tx;
 		}
 	}

@@ -448,7 +448,7 @@ namespace DistricutedCryptographyLib
 
 		/// <summary>
 		/// The public side of the wallet: {"success", "fingerprint", "account" (ExtKeyInfo JSON of m/86'/c'/0', public
-		/// fields only), "bip48" (ExtKeyInfo JSON of m/48'/c'/0'/1', public fields only)}.
+		/// fields only), "bip48" (ExtKeyInfo JSON of m/48'/c'/0'/2', public fields only; native P2WSH since 2026-12-08)}.
 		/// </summary>
 		public string GetPublicInfo(string device, string networkType)
 		{
@@ -459,7 +459,7 @@ namespace DistricutedCryptographyLib
 				{
 					var coin = network.ChainName == ChainName.Mainnet ? "0'" : "1'";
 					var accountPath = "m/86'/" + coin + "/0'";
-					var bip48Path = "m/48'/" + coin + "/0'/1'";
+					var bip48Path = "m/48'/" + coin + "/0'/2'";
 					var account = ExtPubKey.Parse(c.GetXpub(network, KeyPath.Parse(accountPath)), network);
 					var bip48 = ExtPubKey.Parse(c.GetXpub(network, KeyPath.Parse(bip48Path)), network);
 					return Ok(new

@@ -10,7 +10,7 @@ using Xunit;
 namespace NBitcoin.Tests
 {
     /// <summary>
-    /// Tests for SegWitMultiSig - Traditional SegWit P2SH-P2WSH multisig (≤16 participants)
+    /// Tests for SegWitMultiSig - SegWit native P2WSH multisig (≤16 participants)
     /// No owner concept - pure k-of-n multisig using standard OP_CHECKMULTISIG
     /// </summary>
     [Trait("UnitTest", "UnitTest")]
@@ -66,7 +66,7 @@ namespace NBitcoin.Tests
         {
             Console.WriteLine($"\n🧪 TESTING SegWitMultiSig {k}-of-{n} Configuration");
             Console.WriteLine("=" + new string('=', 50));
-            Console.WriteLine($"   • Traditional SegWit P2SH-P2WSH");
+            Console.WriteLine($"   • SegWit native P2WSH");
             Console.WriteLine($"   • Uses standard OP_CHECKMULTISIG");
             Console.WriteLine($"   • ECDSA signatures");
             
@@ -197,13 +197,13 @@ namespace NBitcoin.Tests
             var multiSigScript = PayToMultiSigTemplate.Instance.GenerateScriptPubKey(k, pubKeys);
             var p2wsh = multiSigScript.WitHash.ScriptPubKey;
             var p2shP2wsh = p2wsh.Hash.ScriptPubKey;
-            var address = p2shP2wsh.GetDestinationAddress(Network.RegTest);
+            var address = p2wsh.GetDestinationAddress(Network.RegTest); // native P2WSH, as SegWitMultiSig since 2026-12-08
             
             // Fund the multisig address
             var fundingAmount = Money.Coins(1.0m);
             var fundingTxId = await rpc.SendToAddressAsync(address, fundingAmount);
             var fundingTx = await rpc.GetRawTransactionAsync(fundingTxId);
-            var fundingOutput = fundingTx.Outputs.AsIndexedOutputs().First(o => o.TxOut.ScriptPubKey == p2shP2wsh);
+            var fundingOutput = fundingTx.Outputs.AsIndexedOutputs().First(o => o.TxOut.ScriptPubKey == p2wsh);
             
             // Create spending transaction
             var spendingTx = Network.RegTest.CreateTransaction();
