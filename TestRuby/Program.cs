@@ -83,6 +83,14 @@ if (args.Length > 1 && args[0] == "sizes")
 	return failures == 0 ? 0 : 1;
 }
 
+if (args.Length > 1 && args[0] == "segwit")
+{
+	// SegWit default (2026-12-09): BIP84 Ruby wallets, Delegated P2WSH (35), TEV P2WSH (25); CI emulator + RegTest node
+	SegWitTests.Run(args[1], TestMnemonic, args.Length > 2 ? args[2] : "http://dc:dcregtest@127.0.0.1:18443", Check);
+	Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILED");
+	return failures == 0 ? 0 : 1;
+}
+
 if (args.Length > 1 && args[0] == "groups")
 {
 	// group payments with a Ruby member, against the CI emulator and the local RegTest node

@@ -461,27 +461,42 @@ namespace DistricutedCryptographyLib
 			return ExtPubKey.Parse(GetXpub(network, new KeyPath()), network).PubKey.GetHDFingerPrint();
 		}
 
-		/// <summary>The BIP86 account xpub m/86'/c'/0'.</summary>
-		public ExtPubKey GetAccountXpub(Network network) =>
-			ExtPubKey.Parse(GetXpub(network, RubyUtilityKeys.AccountPath(network)), network);
+		/// <summary>The account xpub m/&lt;purpose&gt;'/c'/0' (86 = BIP86, 84 = BIP84).</summary>
+		public ExtPubKey GetAccountXpub(Network network, int purpose = 86) =>
+			ExtPubKey.Parse(GetXpub(network, RubyUtilityKeys.AccountPath(network, purpose)), network);
 
 		/// <summary>
 		/// The wallet utility keys (login, chat, groups, JSON files, file encryption, HSM). Ruby hands them without
 		/// asking (its PIN already unlocked it for this host), ECDH-encrypted to a one-time key made here.
 		/// </summary>
-		public RubyUtilityKeys GetUtilityKeys(Network network)
+		public RubyUtilityKeys GetUtilityKeys(Network network, int purpose = 86)
 		{
+			RubyUtilityKeys.CheckPurpose(purpose);
 			using var hostKey = new Key();
-			var reply = Call("get_utility_keys",
-				P(("network", ToRubyNetwork(network)), ("pubkey", hostKey.PubKey.ToBytes())), waitsForUser: true)
+			// "purpose" only for BIP84: the message of a BIP86 wallet stays what every Ruby understands
+			var prms = purpose == 86
+				? P(("network", ToRubyNetwork(network)), ("pubkey", hostKey.PubKey.ToBytes()))
+				: P(("network", ToRubyNetwork(network)), ("pubkey", hostKey.PubKey.ToBytes()), ("purpose", (long)purpose));
+			var reply = Call("get_utility_keys", prms, waitsForUser: true)
 				as IDictionary<string, object?>
 				?? throw new RubyException(RubyException.ProtocolError, "Invalid get_utility_keys reply");
 
 			if (!reply.TryGetValue("pubkey", out var pk) || pk is not byte[] devicePub
 				|| !reply.TryGetValue("encrypted", out var enc) || enc is not byte[] encrypted)
 				throw new RubyException(RubyException.ProtocolError, "Invalid get_utility_keys reply");
+			// a Ruby before 1.0.5 ignores "purpose" and would hand the keys of m/86'
+			CheckPurposeReply(reply, purpose, "get_utility_keys");
 
 			return RubyUtilityKeys.FromEncrypted(hostKey, new PubKey(devicePub), encrypted, network);
+		}
+
+		// Ruby 1.0.5+ names the purpose of the keys in its reply; an older Ruby knows only m/86'
+		static void CheckPurposeReply(IDictionary<string, object?> reply, int purpose, string call)
+		{
+			var answered = reply.TryGetValue("purpose", out var p) && p is long l ? (int)l : 86;
+			if (answered != purpose)
+				throw new RubyException(RubyException.ProtocolError,
+					$"This Ruby gave the keys of m/{answered}' to {call} instead of m/{purpose}': update Ruby to version 1.0.5 or later");
 		}
 
 		/// <summary>
@@ -668,35 +683,44 @@ namespace DistricutedCryptographyLib
 		// ---------------------------------------------------------------- HSM on Ruby (docs/ruby-hsm-mode.md §8)
 
 		/// <summary>The generations of an HSM branch (6000 = the HSM in memory, 7000 = the HSM on Ruby) kept by Ruby.</summary>
-		public (int Current, int[] DecryptOnly) HsmGenerations(int branch) =>
-			ReadGenerations(Call("hsm_generations", P(("branch", branch))));
+		public (int Current, int[] DecryptOnly) HsmGenerations(int branch, int purpose = 86) =>
+			ReadGenerations(Call("hsm_generations", HsmParams(purpose, ("branch", branch))), purpose);
+
+		// "purpose" only for BIP84 wallets (the HSM of a BIP86 wallet is what every Ruby since 1.0.2 has)
+		static IDictionary<string, object?> HsmParams(int purpose, params (string key, object? value)[] fields)
+		{
+			RubyUtilityKeys.CheckPurpose(purpose);
+			return purpose == 86 ? P(fields) : P(fields.Append(("purpose", (object?)(long)purpose)).ToArray());
+		}
 
 		/// <summary>Rotate the keys of a branch: Ruby asks on its screen. Returns the new generations.</summary>
-		public (int Current, int[] DecryptOnly) HsmRotate(int branch) =>
-			ReadGenerations(Call("hsm_rotate", P(("branch", branch)), waitsForUser: true));
+		public (int Current, int[] DecryptOnly) HsmRotate(int branch, int purpose = 86) =>
+			ReadGenerations(Call("hsm_rotate", HsmParams(purpose, ("branch", branch)), waitsForUser: true), purpose);
 
 		/// <summary>Finish the rotation of a decrypt-only generation: Ruby asks on its screen.</summary>
-		public (int Current, int[] DecryptOnly) HsmFinish(int branch, int generation) =>
-			ReadGenerations(Call("hsm_finish", P(("branch", branch), ("generation", generation)), waitsForUser: true));
+		public (int Current, int[] DecryptOnly) HsmFinish(int branch, int generation, int purpose = 86) =>
+			ReadGenerations(Call("hsm_finish", HsmParams(purpose, ("branch", branch), ("generation", generation)), waitsForUser: true), purpose);
 
 		/// <summary>After a restore of the words: the generations the wallet had (only while never rotated); Ruby asks.</summary>
-		public (int Current, int[] DecryptOnly) HsmSetGeneration(int branch, int current, IEnumerable<int> decryptOnly) =>
-			ReadGenerations(Call("hsm_set_generation", P(("branch", branch), ("current", current),
-				("decrypt_only", decryptOnly.Select(g => (object?)(long)g).ToList())), waitsForUser: true));
+		public (int Current, int[] DecryptOnly) HsmSetGeneration(int branch, int current, IEnumerable<int> decryptOnly, int purpose = 86) =>
+			ReadGenerations(Call("hsm_set_generation", HsmParams(purpose, ("branch", branch), ("current", current),
+				("decrypt_only", decryptOnly.Select(g => (object?)(long)g).ToList())), waitsForUser: true), purpose);
 
-		static (int, int[]) ReadGenerations(object? result)
+		static (int, int[]) ReadGenerations(object? result, int purpose = 86)
 		{
 			if (result is not IDictionary<string, object?> map || !map.TryGetValue("current", out var c) || c is not long current)
 				throw new RubyException(RubyException.ProtocolError, "Invalid HSM generations reply");
+			CheckPurposeReply(map, purpose, "the HSM");
 			var list = (map.TryGetValue("decrypt_only", out var d) ? d as List<object?> : null) ?? new List<object?>();
 			return ((int)current, list.Select(o => o is long l ? (int)l : 0).ToArray());
 		}
 
-		/// <summary>The public key of the HSM on Ruby m/86'/c'/0'/7000'/&lt;generation&gt;'/&lt;index&gt;' (0 = the current generation), normal mode.</summary>
-		public (PubKey PubKey, int Generation) HsmGetPubKey(Network network, int index, int generation = 0)
+		/// <summary>The public key of the HSM on Ruby m/&lt;purpose&gt;'/c'/0'/7000'/&lt;generation&gt;'/&lt;index&gt;' (0 = the current generation), normal mode.</summary>
+		public (PubKey PubKey, int Generation) HsmGetPubKey(Network network, int index, int generation = 0, int purpose = 86)
 		{
-			var r = Call("hsm_get_pubkey", P(("network", ToRubyNetwork(network)), ("index", index), ("generation", generation)))
+			var r = Call("hsm_get_pubkey", HsmParams(purpose, ("network", ToRubyNetwork(network)), ("index", index), ("generation", generation)))
 				as IDictionary<string, object?> ?? throw new RubyException(RubyException.ProtocolError, "Invalid hsm_get_pubkey reply");
+			CheckPurposeReply(r, purpose, "hsm_get_pubkey");
 			return (new PubKey((byte[])r["pubkey"]!), (int)(long)r["generation"]!);
 		}
 
@@ -705,13 +729,13 @@ namespace DistricutedCryptographyLib
 		/// (Ruby's clock for the HMAC timestamps). Ruby asks on its screen; then it clears its wallet and answers only
 		/// HsmRequest until it restarts. Throws RubyException UserCancelled when declined.
 		/// </summary>
-		public bool HsmEnter(Network network, string apiKey, long utcTime)
+		public bool HsmEnter(Network network, string apiKey, long utcTime, int purpose = 86)
 		{
 			if (string.IsNullOrEmpty(apiKey))
 				throw new ArgumentException("No API key", nameof(apiKey));
 			lock (_sync)
 			{
-				if (ResultOrThrow(SendAndReceive(NewId(), "hsm_enter", P(("network", ToRubyNetwork(network)), ("time", utcTime)), true))
+				if (ResultOrThrow(SendAndReceive(NewId(), "hsm_enter", HsmParams(purpose, ("network", ToRubyNetwork(network)), ("time", utcTime)), true))
 					is not byte[] rubyKey || rubyKey.Length != 33 || !PubKey.TryCreatePubKey(rubyKey, out var rubyPubKey))
 				{
 					try

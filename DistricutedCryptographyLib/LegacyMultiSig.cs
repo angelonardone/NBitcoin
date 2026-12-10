@@ -341,7 +341,20 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		public static string SignSpendWithRuby(GroupSDT group, string bundleJson, string device,
 			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType) =>
-			SignSpendOnJadeRpc(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, false);
+			SignSpendWithRuby(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, "");
+
+		/// <summary>
+		/// Same, with the whole transaction that created each coin (<paramref name="prevTxsJson"/> = ["hex", ...], any
+		/// order; 2026-12-09): Ruby (1.0.5, Jade's segwit fee check) then knows the amount of every coin. Without them a
+		/// payment with several coins shows "Fee may be higher than shown" on Ruby before it signs.
+		/// A Delegated (P2WSH, GroupType 35) group: its members sign here too (chains 2 / 3 of the Ruby wallet's account,
+		/// BIP84 or BIP86); the group is registered on Ruby (type segwit-delegated), so Ruby recognises the change.
+		/// </summary>
+		public static string SignSpendWithRuby(GroupSDT group, string bundleJson, string device,
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson) =>
+			HasOwner(group)
+				? SignDelegatedSpendWithRuby(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, prevTxsJson)
+				: SignSpendOnJadeRpc(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, false, prevTxsJson);
 
 		/// <summary>
 		/// Same as <see cref="SignSpendWithRuby"/> for a member whose keys live on an OFFICIAL (Blockstream-signed) Jade
@@ -351,11 +364,12 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		public static string SignSpendWithJade(GroupSDT group, string bundleJson, string device,
 			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType) =>
-			SignSpendOnJadeRpc(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, true);
+			SignSpendOnJadeRpc(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, true, "");
 
 		// Ruby and the official Jade speak the same RPC; only Ruby has sign_psbt "fee options" (one screen for every level)
 		private static string SignSpendOnJadeRpc(GroupSDT group, string bundleJson, string device,
-			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, bool official)
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, bool official,
+			string prevTxsJson)
 		{
 			var deviceName = official ? "the Jade" : "Ruby";
 			if (HasOwner(group))
@@ -370,6 +384,7 @@ namespace DistricutedCryptographyLib
 				var coin = net.ChainName == ChainName.Mainnet ? "0'" : "1'";
 				var accountPath = KeyPath.Parse("m/48'/" + coin + "/0'/2'");
 				var accounts = MemberAccounts(group, sg, net);
+				var prevTxs = ParsePrevTxs(prevTxsJson, net);
 				Func<Func<RubyClient, SegWitMultiSigSpendInfo>, SegWitMultiSigSpendInfo> withClient = official
 					? action => JadeProcessor.WithJade(device, action)
 					: action => RubyProcessor.WithClient(device, action);
@@ -399,6 +414,8 @@ namespace DistricutedCryptographyLib
 							if (registered)
 								foreach (var request in requests)
 									AddGroupKeyPaths(sg, bundle, request, accounts!, fingerprint, accountPath, account);
+							foreach (var request in requests)
+								AddPrevTxs(request, prevTxs);
 							// one screen for every fee level: only when Ruby can recognise the change (the other levels
 							// differ only in it); otherwise each level is confirmed on its own
 							if (!official && registered && requests.Count > 1 && requests[0].Outputs.Count == 2)
@@ -681,8 +698,9 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		internal static SegWitMultiSigSpendInfo SignExternal(SegWitMultiSigGroup group, SegWitMultiSigBundle bundle,
 			ExtPubKey receivingXpub, ExtPubKey changeXpub, RootedKeyPath memberAccount, int finalPercent,
-			Func<IList<PSBT>, IList<PSBT>> signer)
+			Func<IList<PSBT>, IList<PSBT>> signer, uint receivingChain = 0)
 		{
+			// the member's chains under memberAccount: 0 / 1 (Multi Signature, BIP48 account), 2 / 3 (Delegated P2WSH)
 			if (memberAccount == null) throw new ArgumentNullException(nameof(memberAccount));
 			if (signer == null) throw new ArgumentNullException(nameof(signer));
 			var info = SegWitMultiSigSpend.Check(group, bundle);
@@ -725,7 +743,7 @@ namespace DistricutedCryptographyLib
 				var request = level.Psbt.Clone();
 				for (int i = 0; i < bundle.Inputs.Count; i++)
 				{
-					var path = memberAccount.Derive(new KeyPath((uint)(bundle.Inputs[i].IsChange ? 1 : 0), (uint)bundle.Inputs[i].Sequence));
+					var path = memberAccount.Derive(new KeyPath(receivingChain + (uint)(bundle.Inputs[i].IsChange ? 1 : 0), (uint)bundle.Inputs[i].Sequence));
 					request.Inputs[i].AddKeyPath(pubKeys[i], path);
 				}
 				requests.Add(request);
@@ -753,6 +771,303 @@ namespace DistricutedCryptographyLib
 			}
 			// Check: only members signed, the same members on every level
 			return SegWitMultiSigSpend.Check(group, bundle);
+		}
+
+		// ---------------------------------------------------------------------
+		// Ruby and the SegWit groups (2026-12-09): previous transactions, the Delegated P2WSH group (GroupType 35)
+		// ---------------------------------------------------------------------
+
+		/// <summary>["hex", ...] -> the transactions by id (empty or blank JSON = none).</summary>
+		internal static Dictionary<uint256, Transaction> ParsePrevTxs(string? prevTxsJson, Network net)
+		{
+			var result = new Dictionary<uint256, Transaction>();
+			if (string.IsNullOrWhiteSpace(prevTxsJson))
+				return result;
+			foreach (var hex in JsonSerializer.Deserialize<List<string>>(prevTxsJson, JsonIn) ?? new List<string>())
+			{
+				if (string.IsNullOrWhiteSpace(hex))
+					continue;
+				var tx = Transaction.Parse(hex.Trim(), net);
+				result[tx.GetHash()] = tx;
+			}
+			return result;
+		}
+
+		/// <summary>
+		/// The whole transaction that created each coin of the PSBT, when it is among <paramref name="prevTxs"/>: Ruby then
+		/// checks the amount of every coin (Jade's segwit fee check, Ruby 1.0.5) instead of warning "Fee may be higher".
+		/// </summary>
+		internal static void AddPrevTxs(PSBT psbt, IReadOnlyDictionary<uint256, Transaction> prevTxs)
+		{
+			if (prevTxs.Count == 0)
+				return;
+			foreach (var input in psbt.Inputs)
+			{
+				if (input.NonWitnessUtxo == null && prevTxs.TryGetValue(input.PrevOut.Hash, out var prev))
+				{
+					if (prev.Outputs.Count <= input.PrevOut.N || (input.WitnessUtxo != null
+						&& (prev.Outputs[input.PrevOut.N].Value != input.WitnessUtxo.Value
+							|| prev.Outputs[input.PrevOut.N].ScriptPubKey != input.WitnessUtxo.ScriptPubKey)))
+						throw new InvalidOperationException($"The transaction given for coin {input.PrevOut} does not create it");
+					input.NonWitnessUtxo = prev;
+				}
+			}
+		}
+
+		/// <summary>
+		/// The account of the Ruby wallet whose chains 2 / 3 are the participant's keys of a Delegated P2WSH group:
+		/// m/84'/coin'/0' (BIP84 Ruby wallets) or m/86'/coin'/0' (BIP86); null when neither (another wallet on Ruby).
+		/// </summary>
+		internal static KeyPath? FindRubyChainsAccount(RubyClient c, Network net, ExtPubKey receiving, ExtPubKey change)
+		{
+			foreach (var purpose in new[] { 84, 86 })
+			{
+				var account = c.GetAccountXpub(net, purpose);
+				var r = account.Derive(2);
+				var ch = account.Derive(3);
+				if (r.PubKey == receiving.PubKey && r.ChainCode.SequenceEqual(receiving.ChainCode)
+					&& ch.PubKey == change.PubKey && ch.ChainCode.SequenceEqual(change.ChainCode))
+					return RubyUtilityKeys.AccountPath(net, purpose);
+			}
+			return null;
+		}
+
+		/// <summary>
+		/// The registration of a Delegated P2WSH group on Ruby (type "segwit-delegated", Ruby 1.0.5): the owner's and every
+		/// member's chain keys. The name (Ruby's storage key, at most 15 characters) is a hash of the keys and k, so a group
+		/// whose keys changed is registered again under a new name.
+		/// </summary>
+		public static (string name, string label, int k, (ExtPubKey, ExtPubKey) owner, List<(ExtPubKey, ExtPubKey)> signers)
+			SegWitRubyGroupRecord(GroupSDT group, Network net)
+		{
+			if (!HasOwner(group))
+				throw new ArgumentException("Only a Delegated (P2WSH) group is registered this way");
+			ToSegWitGroup(group, net, out _); // checks every key
+			var owner = (ExtPubKey.Parse(group.ExtPubKeyMultiSigReceiving.Trim(), net), ExtPubKey.Parse(group.ExtPubKeyMultiSigChange.Trim(), net));
+			var signers = (group.Contact ?? new List<ContactItem>())
+				.Where(c => c != null && !string.IsNullOrWhiteSpace(c.ExtPubKeyMultiSigReceiving) && !string.IsNullOrWhiteSpace(c.ExtPubKeyMultiSigChange))
+				.Select(c => (ExtPubKey.Parse(c.ExtPubKeyMultiSigReceiving.Trim(), net), ExtPubKey.Parse(c.ExtPubKeyMultiSigChange.Trim(), net)))
+				.ToList();
+			var text = "segwit-delegated|" + group.MinimumShares + "|" + owner.Item1.ToString(net) + "|" + owner.Item2.ToString(net) + "|"
+				+ string.Join(",", signers.Select(m => m.Item1.ToString(net) + "/" + m.Item2.ToString(net)).OrderBy(x => x, StringComparer.Ordinal));
+			var hash = NBitcoin.Crypto.Hashes.SHA256(System.Text.Encoding.UTF8.GetBytes(text));
+			var name = "dw" + Encoders.Hex.EncodeData(hash).Substring(0, 13);
+			var label = new string((group.GroupName ?? "").Trim().Where(ch => ch >= 32 && ch < 127).Take(40).ToArray());
+			return (name, label.Length > 0 ? label : name, group.MinimumShares, owner, signers);
+		}
+
+		/// <summary>
+		/// Registers a Delegated P2WSH group on Ruby once (the user checks it and its first address on Ruby), so that Ruby
+		/// recognises the group's change and does not show it. Returns "registered", "already registered" or why it was not
+		/// (declined, an older Ruby, no space...): a payment goes on in every case (Ruby then shows the change).
+		/// </summary>
+		internal static string EnsureSegWitRubyGroup(RubyClient c, GroupSDT group, Network net, KeyPath accountPath)
+		{
+			try
+			{
+				var record = SegWitRubyGroupRecord(group, net);
+				if (c.GetRegisteredGroups().ContainsKey(record.name))
+					return "already registered";
+				c.RegisterGroup(net, record.name, record.label, "segwit-delegated", record.k, record.owner, record.signers,
+					accountPath.Derive(2), accountPath.Derive(3));
+				return "registered";
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return "declined on Ruby";
+			}
+			catch (RubyException e)
+			{
+				return "not registered: " + e.Message;
+			}
+		}
+
+		// Ruby's key path on the group's change output (Ruby's change chain 3 key at the change address), so that Ruby
+		// recognises it with the registered group. Searched up to this index past the coins' own.
+		private const int ChangeSearchMargin = 2000;
+
+		private static void AddRubyChangeKeyPath(SegWitMultiSigGroup sg, PSBT psbt, ExtPubKey rubyChange,
+			HDFingerprint fingerprint, KeyPath accountPath, int startSearch)
+		{
+			foreach (var output in psbt.Outputs)
+			{
+				for (int seq = 0; seq <= startSearch + ChangeSearchMargin; seq++)
+				{
+					var ms = sg.GetMultiSig(seq, true);
+					if (ms.Address.ScriptPubKey != output.ScriptPubKey)
+						continue;
+					var pub = rubyChange.Derive((uint)seq).PubKey;
+					if (ms.OwnerPubKey == pub || ms.SignerPubKeys.Contains(pub))
+						output.AddKeyPath(pub, new RootedKeyPath(fingerprint, accountPath.Derive(3).Derive((uint)seq)));
+					break;
+				}
+			}
+		}
+
+		// A member of a Delegated P2WSH group signs on Ruby (see SignSpendWithRuby)
+		private static string SignDelegatedSpendWithRuby(GroupSDT group, string bundleJson, string device,
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson)
+		{
+			try
+			{
+				var net = GetNetwork(networkType);
+				var sg = ToSegWitGroup(group, net, out _);
+				var bundle = FromJson(bundleJson, net);
+				var receiving = ExtPubKey.Parse((receivingExtPubKey ?? "").Trim(), net);
+				var change = ExtPubKey.Parse((changeExtPubKey ?? "").Trim(), net);
+				var prevTxs = ParsePrevTxs(prevTxsJson, net);
+				foreach (var input in bundle.Inputs)
+				{
+					var pub = (input.IsChange ? change : receiving).Derive((uint)input.Sequence).PubKey;
+					if (pub == sg.OwnerPubKey(input.Sequence, input.IsChange))
+						return Err("The owner of the group does not sign with the members: he spends alone");
+				}
+				var maxSeq = bundle.Inputs.Select(x => x.Sequence).DefaultIfEmpty(0).Max();
+				var info = RubyProcessor.WithClient(device, c =>
+				{
+					var fingerprint = c.GetMasterFingerprint(net);
+					var accountPath = FindRubyChainsAccount(c, net, receiving, change)
+						?? throw new InvalidOperationException("This Ruby does not hold the keys of this group member");
+					var status = EnsureSegWitRubyGroup(c, group, net, accountPath);
+					var registered = status == "registered" || status == "already registered";
+					return SignExternal(sg, bundle, receiving, change, new RootedKeyPath(fingerprint, accountPath), finalPercent,
+						requests =>
+						{
+							foreach (var request in requests)
+							{
+								AddPrevTxs(request, prevTxs);
+								if (registered)
+									AddRubyChangeKeyPath(sg, request, change, fingerprint, accountPath, maxSeq);
+							}
+							// one screen for every fee level when Ruby recognises the change (the levels differ only in it)
+							if (registered && requests.Count > 1 && requests[0].Outputs.Count == 2)
+								return c.SignPsbtFeeOptions(requests);
+							return requests.Select(r => c.SignPsbt(r)).ToList();
+						}, receivingChain: 2);
+				});
+				string txHex = "", txId = "";
+				decimal feeBtc = 0m;
+				int vsize = 0;
+				if (finalPercent >= 0)
+				{
+					var tx = SegWitMultiSigSpend.Finalize(sg, bundle, finalPercent);
+					txHex = tx.ToHex();
+					txId = tx.GetHash().ToString();
+					feeBtc = info.Fees[0].ToDecimal(MoneyUnit.BTC);
+					vsize = tx.GetVirtualSize();
+				}
+				return JsonSerializer.Serialize(new
+				{
+					success = true,
+					error = "",
+					bundle = ToJson(bundle),
+					signatures = info.Signatures,
+					required = info.Required,
+					complete = info.Complete,
+					txHex,
+					txId,
+					feeBtc,
+					vsize
+				});
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Err("The payment was declined on Ruby");
+			}
+			catch (Exception e) { return Err(e); }
+		}
+
+		/// <summary>
+		/// The OWNER of a Delegated P2WSH group spends alone with a Ruby wallet (2026-12-09): the transaction of
+		/// <see cref="OwnerSpend"/>, signed on Ruby. The chain keys given (the group's ExtPubKeyMultiSigReceiving / Change of
+		/// the owner) must be chains 2 / 3 of the Ruby wallet's account (m/84' or m/86'). Each coin goes with its witness
+		/// script, the owner's key path and (from <paramref name="prevTxsJson"/>) the transaction that created it; the group
+		/// is registered on Ruby once so that Ruby recognises the change. The signatures are checked before anything is
+		/// returned. Declined on Ruby -> "The payment was declined on Ruby".
+		/// </summary>
+		public static string OwnerSpendWithRuby(GroupSDT group, string utxosJson, string sendTo, string amountBtc,
+			string changeAddr, string feeBtc, bool sendAll, string device, string receivingExtPubKey,
+			string changeExtPubKey, string networkType, string prevTxsJson)
+		{
+			try
+			{
+				var net = GetNetwork(networkType);
+				var sg = ToSegWitGroup(group, net, out _);
+				if (!sg.HasOwner)
+					return Err($"A Multi Signature group has no owner: every payment needs {group.MinimumShares} signatures");
+				var coins = ParseCoins(sg, utxosJson);
+				var receiving = ExtPubKey.Parse((receivingExtPubKey ?? "").Trim(), net);
+				var change = ExtPubKey.Parse((changeExtPubKey ?? "").Trim(), net);
+				var prevTxs = ParsePrevTxs(prevTxsJson, net);
+				var ownerKeys = coins.Select(c => (c.IsChange ? change : receiving).Derive((uint)c.Sequence).PubKey).ToList();
+				for (int i = 0; i < coins.Count; i++)
+					if (ownerKeys[i] != sg.OwnerPubKey(coins[i].Sequence, coins[i].IsChange))
+						return Err("The signing key is not the key of the owner of this group");
+				var maxSeq = coins.Select(x => x.Sequence).DefaultIfEmpty(0).Max();
+
+				var tx = RubyProcessor.WithClient(device, c =>
+				{
+					var fingerprint = c.GetMasterFingerprint(net);
+					var accountPath = FindRubyChainsAccount(c, net, receiving, change)
+						?? throw new InvalidOperationException("This Ruby does not hold the keys of the owner of this group");
+					var status = EnsureSegWitRubyGroup(c, group, net, accountPath);
+					var registered = status == "registered" || status == "already registered";
+					return SegWitMultiSigSpend.OwnerSpendExternal(sg, coins, BitcoinAddress.Create(sendTo.Trim(), net),
+						sendAll ? null : Money.Coins(ParseDec(amountBtc)), sendAll,
+						sendAll ? null : BitcoinAddress.Create((changeAddr ?? "").Trim(), net),
+						Money.Coins(ParseDec(feeBtc)), ownerKeys, psbt =>
+						{
+							for (int i = 0; i < coins.Count; i++)
+								psbt.Inputs[i].AddKeyPath(ownerKeys[i], new RootedKeyPath(fingerprint,
+									accountPath.Derive(coins[i].IsChange ? 3u : 2u).Derive((uint)coins[i].Sequence)));
+							AddPrevTxs(psbt, prevTxs);
+							if (registered)
+								AddRubyChangeKeyPath(sg, psbt, change, fingerprint, accountPath, maxSeq);
+							return c.SignPsbt(psbt);
+						});
+				});
+				var totalIn = coins.Select(c => c.Amount).Sum();
+				return JsonSerializer.Serialize(new
+				{
+					success = true,
+					error = "",
+					txHex = tx.ToHex(),
+					txId = tx.GetHash().ToString(),
+					feeBtc = (totalIn - tx.Outputs.Select(o => o.Value).Sum()).ToDecimal(MoneyUnit.BTC),
+					vsize = tx.GetVirtualSize()
+				});
+			}
+			catch (RubyException e) when (e.Code == RubyException.UserCancelled)
+			{
+				return Err("The payment was declined on Ruby");
+			}
+			catch (Exception e) { return Err(e); }
+		}
+
+		/// <summary>
+		/// Registers a Delegated P2WSH group on the Ruby of a participant (owner or member) whose chain keys are given.
+		/// {"success", "error", "status"} with status "registered" or "already registered".
+		/// </summary>
+		public static string RegisterGroupWithRuby(GroupSDT group, string device, string receivingExtPubKey,
+			string changeExtPubKey, string networkType)
+		{
+			try
+			{
+				var net = GetNetwork(networkType);
+				var receiving = ExtPubKey.Parse((receivingExtPubKey ?? "").Trim(), net);
+				var change = ExtPubKey.Parse((changeExtPubKey ?? "").Trim(), net);
+				return RubyProcessor.WithClient(device, c =>
+				{
+					var accountPath = FindRubyChainsAccount(c, net, receiving, change);
+					if (accountPath == null)
+						return Err("This Ruby does not hold the keys of this group");
+					var status = EnsureSegWitRubyGroup(c, group, net, accountPath);
+					if (status != "registered" && status != "already registered")
+						return Err(status);
+					return JsonSerializer.Serialize(new { success = true, error = "", status });
+				});
+			}
+			catch (Exception e) { return Err(e); }
 		}
 
 		/// <summary>Finalize one level of a bundle that already has the required signatures.</summary>

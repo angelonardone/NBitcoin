@@ -230,16 +230,27 @@ namespace DistricutedCryptographyLib
 		/// Signs a plan on Ruby (BIP86 wallets): Ruby shows the payments, the fee and the change and the user confirms
 		/// there. Returns what SignWithKeys returns.
 		/// </summary>
-		public string SignWithRuby(string device, string planJson)
+		public string SignWithRuby(string device, string planJson) => SignWithRuby(device, planJson, "BIP86");
+
+		/// <summary>
+		/// Signs a plan on Ruby for a wallet of type walletType: "BIP86" (Taproot key path) or "BIP84" (P2WPKH, the default
+		/// of new Ruby wallets since 2026-12-09). Each coin goes with its key path under m/&lt;purpose&gt;'/coin'/0'; a BIP84
+		/// coin also with the whole transaction that created it (Ruby then checks its amount: without it a payment with
+		/// several coins shows "Fee may be higher than shown"). The change goes with its key path, so Ruby recognises it
+		/// and does not show it. Returns what SignWithKeys returns.
+		/// </summary>
+		public string SignWithRuby(string device, string planJson, string walletType)
 		{
 			try
 			{
 				var plan = ReadPlan(planJson, out var net, out var tx, out var coins);
+				var purpose = RubyUtilityKeys.PurposeOf(walletType);
+				var spkType = purpose == 84 ? ScriptPubKeyType.Segwit : ScriptPubKeyType.TaprootBIP86;
 				return RubyProcessor.WithClient(device, c =>
 				{
 					var fingerprint = c.GetMasterFingerprint(net);
-					var accountPath = RubyUtilityKeys.AccountPath(net);
-					var account = c.GetAccountXpub(net);
+					var accountPath = RubyUtilityKeys.AccountPath(net, purpose);
+					var account = c.GetAccountXpub(net, purpose);
 
 					var builder = net.CreateTransactionBuilder();
 					builder.AddCoins(coins);
@@ -251,18 +262,33 @@ namespace DistricutedCryptographyLib
 							throw new InvalidOperationException("A coin to spend has no key path for Ruby");
 						var path = new KeyPath((uint)input.Chain, (uint)input.Index);
 						var pub = account.Derive(path).PubKey;
-						if (pub.GetScriptPubKey(ScriptPubKeyType.TaprootBIP86) != coins[i].ScriptPubKey)
+						if (pub.GetScriptPubKey(spkType) != coins[i].ScriptPubKey)
 							throw new InvalidOperationException(
 								$"The coin {coins[i].Outpoint} is not of this Ruby wallet at {input.Chain}/{input.Index}");
-						RubyPsbt.AddBip86KeyPath(psbt, pub, new RootedKeyPath(fingerprint, accountPath.Derive(path)));
+						var rooted = new RootedKeyPath(fingerprint, accountPath.Derive(path));
+						if (purpose == 86)
+						{
+							RubyPsbt.AddBip86KeyPath(psbt, pub, rooted);
+						}
+						else
+						{
+							var psbtInput = psbt.Inputs.FindIndexedInput(coins[i].Outpoint)
+								?? throw new InvalidOperationException("The plan does not match its transaction");
+							psbtInput.AddKeyPath(pub, rooted);
+							psbtInput.NonWitnessUtxo = Transaction.Parse(input.TxHex.Trim(), net);
+						}
 					}
 					if (plan.ChangeOutput >= 0 && plan.ChangeChain >= 0 && plan.ChangeIndex >= 0)
 					{
 						var path = new KeyPath((uint)plan.ChangeChain, (uint)plan.ChangeIndex);
 						var pub = account.Derive(path).PubKey;
-						if (pub.GetScriptPubKey(ScriptPubKeyType.TaprootBIP86) != tx.Outputs[plan.ChangeOutput].ScriptPubKey)
+						if (pub.GetScriptPubKey(spkType) != tx.Outputs[plan.ChangeOutput].ScriptPubKey)
 							throw new InvalidOperationException("The change address is not of this Ruby wallet");
-						RubyPsbt.AddBip86KeyPath(psbt, pub, new RootedKeyPath(fingerprint, accountPath.Derive(path)));
+						var rooted = new RootedKeyPath(fingerprint, accountPath.Derive(path));
+						if (purpose == 86)
+							RubyPsbt.AddBip86KeyPath(psbt, pub, rooted);
+						else
+							psbt.Outputs[plan.ChangeOutput].AddKeyPath(pub, rooted);
 					}
 
 					var signedPsbt = c.SignPsbt(psbt);

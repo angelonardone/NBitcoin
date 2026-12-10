@@ -31,7 +31,7 @@ internal static class GroupTests
 		var ruby = ProcessorClient(device);
 		ruby.DebugSetMnemonic(mnemonic);
 
-		var accountPath = KeyPath.Parse("m/48'/1'/0'/1'");
+		var accountPath = KeyPath.Parse("m/48'/1'/0'/2'");
 		var masterA = new ExtKey();
 		var masterB = new ExtKey();
 		var a = masterA.Derive(accountPath); // owner, software
@@ -39,11 +39,11 @@ internal static class GroupTests
 		var rubyAccount = ExtPubKey.Parse(ruby.GetXpub(net, accountPath), net);
 		var rubyFingerprint = ruby.GetMasterFingerprint(net);
 		var mnemonicAccount = new Mnemonic(mnemonic).DeriveExtKey().Derive(accountPath).Neuter();
-		check("Ruby m/48'/1'/0'/1' = the words", rubyAccount.GetPublicKey() == mnemonicAccount.GetPublicKey(), "");
+		check("Ruby m/48'/1'/0'/2' = the words", rubyAccount.GetPublicKey() == mnemonicAccount.GetPublicKey(), "");
 
 		string X(ExtPubKey k) => k.ToString(net);
-		// the account key with its origin, as the wallet sends it since 2026-11-13: [fingerprint/48'/1'/0'/1']xpub
-		string Origin(HDFingerprint fp, ExtPubKey account) => $"[{fp}/48'/1'/0'/1']{X(account)}";
+		// the account key with its origin, as the wallet sends it since 2026-11-13: [fingerprint/48'/1'/0'/2']xpub
+		string Origin(HDFingerprint fp, ExtPubKey account) => $"[{fp}/48'/1'/0'/2']{X(account)}";
 		// withAccounts: a group made after 2026-11-13 (every member gave his account key: registered on Ruby)
 		GroupSDT Group(int k, bool withAccounts = false) => new GroupSDT
 		{

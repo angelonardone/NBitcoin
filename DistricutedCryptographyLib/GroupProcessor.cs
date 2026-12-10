@@ -76,6 +76,14 @@ namespace DistricutedCryptographyLib
 			return LegacyMultiSig.SignSpendWithRuby(_group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType);
 		}
 
+		// The same with the transactions that created the coins (prevTxsJson = ["hex", ...], 2026-12-09): with them Ruby
+		// checks the amount of every coin (else, with several coins, "Fee may be higher than shown" on Ruby).
+		public string SignLegacySpendWithRubyTx(string bundleJson, string device, string receivingExtPubKey,
+			string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson)
+		{
+			return LegacyMultiSig.SignSpendWithRuby(_group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, prevTxsJson);
+		}
+
 		// The same as SignLegacySpendWithRuby for a member whose keys live on an official Jade (2026-11-26): one
 		// confirmation per fee level (the official firmware has no fee options).
 		public string SignLegacySpendWithJade(string bundleJson, string device, string receivingExtPubKey,

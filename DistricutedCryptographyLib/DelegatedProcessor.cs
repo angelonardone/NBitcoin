@@ -79,6 +79,14 @@ namespace DistricutedCryptographyLib
 			return DelegatedMultiSigSpend.SignSpendWithRuby(_group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType);
 		}
 
+		// The same with the transactions that created the coins (prevTxsJson = ["hex", ...], 2026-12-09): with them Ruby
+		// checks the amount of every coin of a P2WSH group (else "Fee may be higher than shown").
+		public string SignSpendWithRubyTx(string bundleJson, string device, string receivingExtPubKey, string changeExtPubKey,
+			int finalPercent, string networkType, string prevTxsJson)
+		{
+			return DelegatedMultiSigSpend.SignSpendWithRuby(_group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, prevTxsJson);
+		}
+
 		// Finalize one level of a bundle that already has the required signatures.
 		public string FinalizeSpend(string bundleJson, int percent, string networkType)
 		{
@@ -106,6 +114,15 @@ namespace DistricutedCryptographyLib
 			string feeBtc, bool sendAll, string device, string receivingExtPubKey, string changeExtPubKey, string networkType)
 		{
 			return DelegatedMultiSigSpend.OwnerSpendWithRuby(_group, utxosJson, sendTo, amountBtc, changeAddr, feeBtc, sendAll, device, receivingExtPubKey, changeExtPubKey, networkType);
+		}
+
+		// The same with the transactions that created the coins (prevTxsJson = ["hex", ...], 2026-12-09): needed by the
+		// P2WSH Delegated group (GroupType 35), whose owner's chain keys are chains 2 / 3 of the Ruby wallet (m/84' or m/86').
+		public string OwnerSpendWithRubyTx(string utxosJson, string sendTo, string amountBtc, string changeAddr,
+			string feeBtc, bool sendAll, string device, string receivingExtPubKey, string changeExtPubKey, string networkType,
+			string prevTxsJson)
+		{
+			return DelegatedMultiSigSpend.OwnerSpendWithRuby(_group, utxosJson, sendTo, amountBtc, changeAddr, feeBtc, sendAll, device, receivingExtPubKey, changeExtPubKey, networkType, prevTxsJson);
 		}
 
 		// Registers the group on the Ruby of a participant (the user checks it on Ruby), so that Ruby recognises the

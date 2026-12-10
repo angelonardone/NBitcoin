@@ -394,31 +394,45 @@ namespace DistricutedCryptographyLib
 		}
 
 		/// <summary>The HSM generations Ruby keeps for a branch (6000 = HSM in memory, 7000 = HSM on Ruby): {"success", "current", "decryptOnly" ("3,2")}.</summary>
-		public string HsmGenerations(string device, int branch) =>
-			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmGenerations(branch)))));
+		public string HsmGenerations(string device, int branch) => HsmGenerations(device, branch, "BIP86");
+
+		/// <summary>Same, for the HSM of the account of walletType ("BIP84" or "BIP86"; BIP84 needs Ruby 1.0.5).</summary>
+		public string HsmGenerations(string device, int branch, string walletType) =>
+			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmGenerations(branch, RubyUtilityKeys.PurposeOf(walletType))))));
 
 		/// <summary>Rotate the HSM keys of a branch (Ruby asks): {"success", "cancelled", "current", "decryptOnly"}.</summary>
-		public string HsmRotate(string device, int branch) =>
-			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmRotate(branch)))));
+		public string HsmRotate(string device, int branch) => HsmRotate(device, branch, "BIP86");
+
+		public string HsmRotate(string device, int branch, string walletType) =>
+			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmRotate(branch, RubyUtilityKeys.PurposeOf(walletType))))));
 
 		/// <summary>Finish the rotation of a decrypt-only generation (Ruby asks).</summary>
-		public string HsmFinish(string device, int branch, int generation) =>
-			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmFinish(branch, generation)))));
+		public string HsmFinish(string device, int branch, int generation) => HsmFinish(device, branch, generation, "BIP86");
+
+		public string HsmFinish(string device, int branch, int generation, string walletType) =>
+			HsmCall(() => WithClient(device, c => Ok(Gens(c.HsmFinish(branch, generation, RubyUtilityKeys.PurposeOf(walletType))))));
 
 		/// <summary>After a restore of the words (or Replace Ruby): the generations the wallet had, once (Ruby asks).</summary>
 		public string HsmSetGeneration(string device, int branch, int current, string decryptOnly) =>
+			HsmSetGeneration(device, branch, current, decryptOnly, "BIP86");
+
+		public string HsmSetGeneration(string device, int branch, int current, string decryptOnly, string walletType) =>
 			HsmCall(() =>
 			{
 				if (!HsmService.TryParseGenerations(decryptOnly, out var list, out var error))
 					return Err(error);
-				return WithClient(device, c => Ok(Gens(c.HsmSetGeneration(branch, current, list))));
+				var purpose = RubyUtilityKeys.PurposeOf(walletType);
+				return WithClient(device, c => Ok(Gens(c.HsmSetGeneration(branch, current, list, purpose))));
 			});
 
 		/// <summary>The public key of the HSM on Ruby (7000'/generation'/index', 0 = current), normal mode: {"success", "pubkey", "generation"}.</summary>
 		public string HsmGetPubKey(string device, string networkType, int index, int generation) =>
+			HsmGetPubKey(device, networkType, index, generation, "BIP86");
+
+		public string HsmGetPubKey(string device, string networkType, int index, int generation, string walletType) =>
 			HsmCall(() => WithClient(device, c =>
 			{
-				var (pub, g) = c.HsmGetPubKey(RubyClient.ToNetwork(networkType), index, generation);
+				var (pub, g) = c.HsmGetPubKey(RubyClient.ToNetwork(networkType), index, generation, RubyUtilityKeys.PurposeOf(walletType));
 				return Ok(new { success = true, error = "", pubkey = pub.ToHex(), generation = g });
 			}));
 
@@ -427,13 +441,18 @@ namespace DistricutedCryptographyLib
 		/// process (HsmManager) relays every request to it. apiKey = the API key of hsm.dat (Ruby checks the HMAC itself).
 		/// {"success", "error", "cancelled", "current", "decryptOnly"}.
 		/// </summary>
-		public string HsmEnter(string device, string networkType, string apiKey) =>
+		public string HsmEnter(string device, string networkType, string apiKey) => HsmEnter(device, networkType, apiKey, "BIP86");
+
+		/// <summary>Same, for the HSM of the account of walletType ("BIP84" or "BIP86"; BIP84 needs Ruby 1.0.5).</summary>
+		public string HsmEnter(string device, string networkType, string apiKey, string walletType) =>
 			HsmCall(() =>
 			{
 				var network = RubyClient.ToNetwork(networkType);
+				var purpose = RubyUtilityKeys.PurposeOf(walletType);
 				EnsureConnected(device);
-				var gens = WithClient(device, c => c.HsmGenerations(7000));
-				if (!WithClient(device, c => c.HsmEnter(network, apiKey, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+				// (also refuses a Ruby before 1.0.5 for a BIP84 wallet: it would start the HSM of m/86')
+				var gens = WithClient(device, c => c.HsmGenerations(7000, purpose));
+				if (!WithClient(device, c => c.HsmEnter(network, apiKey, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), purpose)))
 					return Err("Ruby did not start the HSM");
 				DistricutedCryptographyLib.HsmManager.Clear();
 				if (!DistricutedCryptographyLib.HsmManager.InitializeOnRuby(device, apiKey, gens.Current, string.Join(",", gens.DecryptOnly)))
@@ -450,15 +469,22 @@ namespace DistricutedCryptographyLib
 		/// The public side of the wallet: {"success", "fingerprint", "account" (ExtKeyInfo JSON of m/86'/c'/0', public
 		/// fields only), "bip48" (ExtKeyInfo JSON of m/48'/c'/0'/2', public fields only; native P2WSH since 2026-12-08)}.
 		/// </summary>
-		public string GetPublicInfo(string device, string networkType)
+		public string GetPublicInfo(string device, string networkType) => GetPublicInfo(device, networkType, "BIP86");
+
+		/// <summary>
+		/// Same, with the account of walletType: "BIP84" -> m/84'/c'/0' (the default of new Ruby wallets since
+		/// 2026-12-09), "BIP86" -> m/86'/c'/0'.
+		/// </summary>
+		public string GetPublicInfo(string device, string networkType, string walletType)
 		{
 			try
 			{
 				var network = RubyClient.ToNetwork(networkType);
+				var purpose = RubyUtilityKeys.PurposeOf(walletType);
 				return WithClient(device, c =>
 				{
 					var coin = network.ChainName == ChainName.Mainnet ? "0'" : "1'";
-					var accountPath = "m/86'/" + coin + "/0'";
+					var accountPath = "m/" + purpose + "'/" + coin + "/0'";
 					var bip48Path = "m/48'/" + coin + "/0'/2'";
 					var account = ExtPubKey.Parse(c.GetXpub(network, KeyPath.Parse(accountPath)), network);
 					var bip48 = ExtPubKey.Parse(c.GetXpub(network, KeyPath.Parse(bip48Path)), network);
@@ -522,13 +548,17 @@ namespace DistricutedCryptographyLib
 		/// "jsonFiles", "fileEncryption", "hsm"} as extended private keys (xprv / tprv) of 1000'/0', 2000'/0',
 		/// 3000'/0', 4000'/0', 5000'/0' and 6000' of the BIP86 account: the same keys a software wallet derives.
 		/// </summary>
-		public string GetUtilityKeys(string device, string networkType)
+		public string GetUtilityKeys(string device, string networkType) => GetUtilityKeys(device, networkType, "BIP86");
+
+		/// <summary>Same, from the account of walletType ("BIP84" needs Ruby 1.0.5: an older one is refused).</summary>
+		public string GetUtilityKeys(string device, string networkType, string walletType)
 		{
 			try
 			{
+				var purpose = RubyUtilityKeys.PurposeOf(walletType);
 				return WithClient(device, c =>
 				{
-					var keys = c.GetUtilityKeys(RubyClient.ToNetwork(networkType));
+					var keys = c.GetUtilityKeys(RubyClient.ToNetwork(networkType), purpose);
 					return Ok(new
 					{
 						success = true,

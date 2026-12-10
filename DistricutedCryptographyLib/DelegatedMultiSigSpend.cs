@@ -519,9 +519,21 @@ namespace DistricutedCryptographyLib
 		/// </summary>
 		public static string OwnerSpendWithRuby(GroupSDT group, string utxosJson, string sendTo, string amountBtc,
 			string changeAddr, string feeBtc, bool sendAll, string device, string receivingExtPubKey,
-			string changeExtPubKey, string networkType)
+			string changeExtPubKey, string networkType) =>
+			OwnerSpendWithRuby(group, utxosJson, sendTo, amountBtc, changeAddr, feeBtc, sendAll, device, receivingExtPubKey,
+				changeExtPubKey, networkType, "");
+
+		/// <summary>
+		/// Same, with the transactions that created the coins (<paramref name="prevTxsJson"/> = ["hex", ...]; used by the
+		/// P2WSH Delegated group, GroupType 35, 2026-12-09: LegacyMultiSig.OwnerSpendWithRuby; a Taproot coin needs none).
+		/// </summary>
+		public static string OwnerSpendWithRuby(GroupSDT group, string utxosJson, string sendTo, string amountBtc,
+			string changeAddr, string feeBtc, bool sendAll, string device, string receivingExtPubKey,
+			string changeExtPubKey, string networkType, string prevTxsJson)
 		{
-			if (LegacyMultiSig.HasOwner(group)) return Err("A Delegated Multi Signature group can not be signed on Ruby yet: use a software wallet");
+			if (LegacyMultiSig.HasOwner(group))
+				return LegacyMultiSig.OwnerSpendWithRuby(group, utxosJson, sendTo, amountBtc, changeAddr, feeBtc, sendAll, device,
+					receivingExtPubKey, changeExtPubKey, networkType, prevTxsJson);
 			try
 			{
 				if (IsOwnerless(group))
@@ -618,9 +630,19 @@ namespace DistricutedCryptographyLib
 		/// Declined on Ruby -> {"success": false, "error": "The payment was declined on Ruby"}.
 		/// </summary>
 		public static string SignSpendWithRuby(GroupSDT group, string bundleJson, string device,
-			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType)
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType) =>
+			SignSpendWithRuby(group, bundleJson, device, receivingExtPubKey, changeExtPubKey, finalPercent, networkType, "");
+
+		/// <summary>
+		/// Same, with the transactions that created the coins (<paramref name="prevTxsJson"/> = ["hex", ...]; used by the
+		/// P2WSH Delegated group, GroupType 35, 2026-12-09: LegacyMultiSig.SignSpendWithRuby; a Taproot coin needs none).
+		/// </summary>
+		public static string SignSpendWithRuby(GroupSDT group, string bundleJson, string device,
+			string receivingExtPubKey, string changeExtPubKey, int finalPercent, string networkType, string prevTxsJson)
 		{
-			if (LegacyMultiSig.HasOwner(group)) return Err("A Delegated Multi Signature group can not be signed on Ruby yet: use a software wallet");
+			if (LegacyMultiSig.HasOwner(group))
+				return LegacyMultiSig.SignSpendWithRuby(group, bundleJson, device, receivingExtPubKey, changeExtPubKey,
+					finalPercent, networkType, prevTxsJson);
 			try
 			{
 				var net = GetNetwork(networkType);
@@ -852,7 +874,8 @@ namespace DistricutedCryptographyLib
 		public static string RegisterGroupWithRuby(GroupSDT group, string device, string receivingExtPubKey,
 			string changeExtPubKey, string networkType)
 		{
-			if (LegacyMultiSig.HasOwner(group)) return Err("A Delegated Multi Signature group can not be signed on Ruby yet: use a software wallet");
+			if (LegacyMultiSig.HasOwner(group))
+				return LegacyMultiSig.RegisterGroupWithRuby(group, device, receivingExtPubKey, changeExtPubKey, networkType);
 			try
 			{
 				var net = GetNetwork(networkType);

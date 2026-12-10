@@ -42,15 +42,33 @@ namespace DistricutedCryptographyLib
 			Network = network;
 		}
 
-		/// <summary>The BIP86 account path of a network: m/86'/0'/0' on mainnet, m/86'/1'/0' otherwise.</summary>
-		public static KeyPath AccountPath(Network network) =>
-			new KeyPath(network.ChainName == ChainName.Mainnet ? "86'/0'/0'" : "86'/1'/0'");
+		/// <summary>The account path of a network: m/&lt;purpose&gt;'/0'/0' on mainnet, m/&lt;purpose&gt;'/1'/0' otherwise.
+		/// purpose 86 = BIP86 (Taproot) wallets, 84 = BIP84 wallets (the app's default since 2026-12-09).</summary>
+		public static KeyPath AccountPath(Network network, int purpose = 86)
+		{
+			CheckPurpose(purpose);
+			return new KeyPath($"{purpose}'/{(network.ChainName == ChainName.Mainnet ? 0 : 1)}'/0'");
+		}
+
+		/// <summary>The purpose of a Ruby wallet type: "BIP84" -> 84, "BIP86" -> 86 (a Ruby wallet is one of the two).</summary>
+		public static int PurposeOf(string walletType) => (walletType ?? "").Trim().ToUpperInvariant() switch
+		{
+			"BIP84" => 84,
+			"BIP86" => 86,
+			_ => throw new ArgumentException("A Ruby wallet is BIP84 or BIP86, not " + walletType)
+		};
+
+		internal static void CheckPurpose(int purpose)
+		{
+			if (purpose != 84 && purpose != 86)
+				throw new ArgumentException("A Ruby wallet account is m/84' or m/86', not m/" + purpose + "'");
+		}
 
 		/// <summary>The software derivation, from the words (no passphrase): what a wallet without Ruby does.</summary>
-		public static RubyUtilityKeys FromMnemonic(string mnemonic, Network network)
+		public static RubyUtilityKeys FromMnemonic(string mnemonic, Network network, int purpose = 86)
 		{
 			var master = new Mnemonic(mnemonic.Trim()).DeriveExtKey();
-			return FromAccountKey(master.Derive(AccountPath(network)), network);
+			return FromAccountKey(master.Derive(AccountPath(network, purpose)), network);
 		}
 
 		/// <summary>The software derivation from the BIP86 account extended private key.</summary>

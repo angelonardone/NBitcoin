@@ -674,5 +674,59 @@ namespace NBitcoin
 			Validate(tx, psbt.Inputs.Select(i => i.WitnessUtxo).ToArray());
 			return tx;
 		}
+
+		/// <summary>
+		/// The owner spends alone with his keys on an external signer (Ruby, 2026-12-09): the same transaction as
+		/// <see cref="OwnerSpend"/>. The PSBT (each input with its amount and witness script) goes to
+		/// <paramref name="signer"/>, which adds what the device needs (key paths, previous transactions) and returns it
+		/// signed with the owner's key on every input (SIGHASH_ALL). Each signature is checked here, the witness
+		/// <c>[sig, script]</c> is built and the transaction goes through the script interpreter.
+		/// <paramref name="ownerPubKeys"/> gives the owner's key of each coin (checked against the group).
+		/// </summary>
+		public static Transaction OwnerSpendExternal(SegWitMultiSigGroup group, IList<SegWitMultiSigUtxo> utxos,
+			BitcoinAddress destination, Money amount, bool sendAll, BitcoinAddress change, Money fee,
+			IList<PubKey> ownerPubKeys, Func<PSBT, PSBT> signer)
+		{
+			if (group == null) throw new ArgumentNullException(nameof(group));
+			if (!group.HasOwner) throw new ArgumentException("This group has no owner: every payment needs the signatures of the members");
+			if (utxos == null || utxos.Count == 0) throw new ArgumentException("No coins to spend");
+			if (destination == null) throw new ArgumentNullException(nameof(destination));
+			if (fee == null || fee <= Money.Zero) throw new ArgumentException("The fee must be greater than zero");
+			if (!sendAll && change == null) throw new ArgumentNullException(nameof(change));
+			if (ownerPubKeys == null || ownerPubKeys.Count != utxos.Count) throw new ArgumentException("One owner key per coin");
+			if (signer == null) throw new ArgumentNullException(nameof(signer));
+
+			var tx = BuildTransaction(group.Network, utxos, destination, amount, sendAll, change, fee, "the fee");
+			var psbt = PSBT.FromTransaction(tx, group.Network);
+			var scripts = new List<Script>();
+			for (int i = 0; i < utxos.Count; i++)
+			{
+				var ms = group.GetMultiSig(utxos[i].Sequence, utxos[i].IsChange);
+				if (ownerPubKeys[i] != ms.OwnerPubKey)
+					throw new ArgumentException("The signing key is not the key of the owner of this group");
+				psbt.Inputs[i].WitnessUtxo = new TxOut(utxos[i].Amount, ms.Address.ScriptPubKey);
+				psbt.Inputs[i].WitnessScript = ms.MultisigScript;
+				scripts.Add(ms.MultisigScript);
+			}
+			var spent = psbt.Inputs.Select(i => i.WitnessUtxo).ToArray();
+			var signed = signer(psbt.Clone()) ?? throw new InvalidOperationException("The signer returned nothing");
+			if (signed.GetGlobalTransaction().GetHash() != tx.GetHash())
+				throw new InvalidOperationException("The signer returned a different transaction");
+			var precomputed = tx.PrecomputeTransactionData(spent);
+			for (int i = 0; i < utxos.Count; i++)
+			{
+				if (!signed.Inputs[i].PartialSigs.TryGetValue(ownerPubKeys[i], out var sig))
+					throw new InvalidOperationException($"The signer did not sign input {i}");
+				if (sig.SigHash != SigHash.All)
+					throw new InvalidOperationException($"The signer used another sighash on input {i}");
+				var hash = tx.GetSignatureHash(scripts[i], i, SigHash.All, spent[i], HashVersion.WitnessV0, precomputed);
+				if (!ownerPubKeys[i].Verify(hash, sig.Signature))
+					throw new InvalidOperationException($"The signature of input {i} is not valid");
+				tx.Inputs[i].ScriptSig = Script.Empty;
+				tx.Inputs[i].WitScript = new WitScript(new[] { sig.ToBytes(), scripts[i].ToBytes() });
+			}
+			Validate(tx, spent);
+			return tx;
+		}
 	}
 }

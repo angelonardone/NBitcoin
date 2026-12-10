@@ -94,7 +94,7 @@ internal static class KbFlowTests
 			&& account.GetProperty("PrivateKey").GetString() == "" && ext.GetProperty("PrivateKeyTaproot").GetString() == "",
 			ext.GetProperty("NuterPublicKeyTaproot").GetString()![..16] + "...");
 		check("GetPublicInfo bip48", info.GetProperty("bip48").GetProperty("Extended").GetProperty("NuterPublicKey").GetString()
-			== master.Derive(new KeyPath("48'/1'/0'/1'")).Neuter().ToString(net), "");
+			== master.Derive(new KeyPath("48'/1'/0'/2'")).Neuter().ToString(net), ""); // native P2WSH since 2026-12-08
 		check("GetPublicInfo fingerprint", info.GetProperty("fingerprint").GetString() == master.GetPublicKey().GetHDFingerPrint().ToString(), "");
 
 		var keys = J(p.GetUtilityKeys(device, NetworkType));
