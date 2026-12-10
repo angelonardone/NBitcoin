@@ -771,6 +771,196 @@ internal static class SizeTests
 			}
 		}
 
+		// ---------------------------------------------------------------- SegWit groups (ruby-1.0.5, 2026-12-10)
+		// Delegated 35 (P2WSH, members = chains 2/3 of the BIP84 account) and Multi Signature 50 (wsh(sortedmulti), BIP48
+		// 2'). Since 1.0.5 every coin travels with the transaction that created it (non_witness_utxo). Each coin here
+		// comes from its own funding transaction as a personal wallet pays a group: 1 P2WPKH input (with its witness),
+		// the coin and a change output (TESTRUBY_SIZES_PREVINS: inputs of that funding transaction, default 1).
+		if (Want("segwit") || Want("segdel") || Want("segms") || Want("segowner"))
+		{
+			var prevIns = int.Parse(Environment.GetEnvironmentVariable("TESTRUBY_SIZES_PREVINS") ?? "1", CultureInfo.InvariantCulture);
+			var ruby84 = ExtPubKey.Parse(Client().GetXpub(Net, KeyPath.Parse("m/84'/1'/0'")), Net);
+			(List<object> coins, string prevTxs) Funded(Func<int, string> address, int n)
+			{
+				var coins = new List<object>();
+				var hexes = new List<string>();
+				for (int i = 0; i < n; i++)
+				{
+					var tx = Net.CreateTransaction();
+					for (int j = 0; j < prevIns; j++)
+					{
+						var txin = tx.Inputs.Add(new OutPoint(uint256.Parse(FakeTxId()), 1));
+						txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
+					}
+					tx.Outputs.Add(Money.Coins(0.01m), BitcoinAddress.Create(address(i), Net));
+					tx.Outputs.Add(Money.Coins(0.0123m), new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+					coins.Add(new { TxId = tx.GetHash().ToString(), Vout = 0, AmountBtc = "0.01", Sequence = i, IsChange = false, Address = address(i) });
+					hexes.Add(tx.ToHex());
+				}
+				return (coins, JsonSerializer.Serialize(hexes));
+			}
+			var capS = Psram ? 4000 : 120;
+
+			// Delegated 35: software owner, n members (Ruby the first), k sign
+			void SegDel(int n, int k, int levels, bool rubyLast, bool withPrev, int start)
+			{
+				Clean();
+				var others = Enumerable.Range(0, n + 1).Select(_ => new ExtKey().Derive(KeyPath.Parse("m/84'/1'/0'"))).ToList();
+				var contacts = new List<ContactItem>
+				{ new ContactItem { ContactUserName = "Ruby", ExtPubKeyMultiSigReceiving = X(ruby84.Derive(2)), ExtPubKeyMultiSigChange = X(ruby84.Derive(3)) } };
+				for (int i = 1; i < n; i++)
+					contacts.Add(new ContactItem { ContactUserName = $"P{i}", ExtPubKeyMultiSigReceiving = X(others[i].Neuter().Derive(2)), ExtPubKeyMultiSigChange = X(others[i].Neuter().Derive(3)) });
+				var g = new GroupSDT
+				{
+					GroupId = Guid.NewGuid(), GroupType = 35, GroupName = $"SegSize {k}of{n}", AmIGroupOwner = true, IsActive = true,
+					MinimumShares = (short)k, ExtPubKeyMultiSigReceiving = X(others[n].Neuter().Derive(2)), ExtPubKeyMultiSigChange = X(others[n].Neuter().Derive(3)),
+					Contact = contacts
+				};
+				var dp = new DelegatedProcessor();
+				dp.FromSDT(g);
+				var addr = Cached(i => J(dp.CreateAddress(i, false, "RegTest")).GetProperty("address").GetString()!);
+				var change = J(dp.CreateAddress(0, true, "RegTest")).GetProperty("address").GetString()!;
+				Measure("Delegated SegWit (35)" + (withPrev ? "" : ", WITHOUT previous txs"), rubyLast ? "member, last signer" : "member, first signer",
+					$"{k} of {n}", levels, start, capS, coins =>
+					{
+						var (list, prevTxs) = Funded(addr, coins);
+						var built = J(dp.BuildSpend(JsonSerializer.Serialize(list), dest, Amount(coins), change, "0.0001", Percents(levels), false, "RegTest"));
+						if (!built.GetProperty("success").GetBoolean())
+							return (false, "build: " + built.GetProperty("error").GetString());
+						var bundle = built.GetProperty("bundle").GetString()!;
+						if (InputsOf(bundle) != coins)
+							return (false, $"build used {InputsOf(bundle)} coins of {coins}");
+						var level = -1;
+						if (rubyLast)
+						{
+							for (int i = 1; i < k; i++)
+							{
+								var s = J(dp.SignSpend(bundle, others[i].Derive(2).ToString(Net), others[i].Derive(3).ToString(Net), -1, "RegTest"));
+								if (!s.GetProperty("success").GetBoolean())
+									return (false, "software signer: " + s.GetProperty("error").GetString());
+								bundle = s.GetProperty("bundle").GetString()!;
+							}
+							Counter().Reset();
+							level = 0;
+						}
+						return Result(J(withPrev
+							? dp.SignSpendWithRubyTx(bundle, _device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), level, "RegTest", prevTxs)
+							: dp.SignSpendWithRuby(bundle, _device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), level, "RegTest")));
+					});
+			}
+
+			// Multi Signature 50 native: software creator + n-1 contacts (Ruby the first), k sign
+			var msPath = KeyPath.Parse("m/48'/1'/0'/2'");
+			var rubyMs = ExtPubKey.Parse(Client().GetXpub(Net, msPath), Net);
+			var rubyFp = Client().GetMasterFingerprint(Net);
+			string MsOrigin(HDFingerprint fp, ExtPubKey account) => $"[{fp}/48'/1'/0'/2']{X(account)}";
+			void SegMs(int n, int k, int levels, bool rubyLast, int start)
+			{
+				Clean();
+				var masters = Enumerable.Range(0, n).Select(_ => new ExtKey()).ToList();
+				var accounts = masters.Select(m => m.Derive(msPath)).ToList();
+				var contacts = new List<ContactItem>
+				{
+					new ContactItem { ContactUserName = "Ruby", ExtPubKeyMultiSigReceiving = X(rubyMs.Derive(0)), ExtPubKeyMultiSigChange = X(rubyMs.Derive(1)),
+						ExtPubKeyMultiSigAccount = MsOrigin(rubyFp, rubyMs) }
+				};
+				for (int i = 1; i < n - 1; i++)
+					contacts.Add(new ContactItem { ContactUserName = $"P{i}", ExtPubKeyMultiSigReceiving = X(accounts[i].Derive(0).Neuter()),
+						ExtPubKeyMultiSigChange = X(accounts[i].Derive(1).Neuter()), ExtPubKeyMultiSigAccount = MsOrigin(masters[i].GetPublicKey().GetHDFingerPrint(), accounts[i].Neuter()) });
+				var g = new GroupSDT
+				{
+					GroupId = Guid.NewGuid(), GroupType = 50, GroupName = $"SegMs {k}of{n}", AmIGroupOwner = true, IsActive = true,
+					MinimumShares = (short)k,
+					ExtPubKeyMultiSigReceiving = X(accounts[0].Derive(0).Neuter()), ExtPubKeyMultiSigChange = X(accounts[0].Derive(1).Neuter()),
+					ExtPubKeyMultiSigAccount = MsOrigin(masters[0].GetPublicKey().GetHDFingerPrint(), accounts[0].Neuter()),
+					Contact = contacts
+				};
+				var gp = new GroupProcessor();
+				gp.FromSDT(g);
+				var addr = Cached(i => J(gp.CreateLegacyAddress(i, false, "RegTest")).GetProperty("address").GetString()!);
+				var change = J(gp.CreateLegacyAddress(0, true, "RegTest")).GetProperty("address").GetString()!;
+				var software = accounts.Take(n - 1).ToList();
+				Measure("Multi Signature SegWit (50)", rubyLast ? "member, last signer" : "member, first signer", $"{k} of {n}", levels, start, capS, coins =>
+				{
+					var (list, prevTxs) = Funded(addr, coins);
+					var built = J(gp.BuildLegacySpend(JsonSerializer.Serialize(list), dest, Amount(coins), change, "0.0001", Percents(levels), false, "RegTest"));
+					if (!built.GetProperty("success").GetBoolean())
+						return (false, "build: " + built.GetProperty("error").GetString());
+					var bundle = built.GetProperty("bundle").GetString()!;
+					if (InputsOf(bundle) != coins)
+						return (false, $"build used {InputsOf(bundle)} coins of {coins}");
+					var level = -1;
+					if (rubyLast)
+					{
+						for (int i = 0; i < k - 1; i++)
+						{
+							var s = J(gp.SignLegacySpend(bundle, software[i].Derive(0).ToString(Net), software[i].Derive(1).ToString(Net), -1, "RegTest"));
+							if (!s.GetProperty("success").GetBoolean())
+								return (false, "software signer: " + s.GetProperty("error").GetString());
+							bundle = s.GetProperty("bundle").GetString()!;
+						}
+						Counter().Reset();
+						level = 0;
+					}
+					return Result(J(gp.SignLegacySpendWithRubyTx(bundle, _device, X(rubyMs.Derive(0)), X(rubyMs.Derive(1)), level, "RegTest", prevTxs)));
+				});
+			}
+
+			// Delegated 35, Ruby the owner spending alone
+			void SegOwner(int n, int k, int start)
+			{
+				Clean();
+				var others = Enumerable.Range(0, n).Select(_ => new ExtKey().Derive(KeyPath.Parse("m/84'/1'/0'"))).ToList();
+				var g = new GroupSDT
+				{
+					GroupId = Guid.NewGuid(), GroupType = 35, GroupName = $"SegOwn {k}of{n}", AmIGroupOwner = true, IsActive = true,
+					MinimumShares = (short)k, ExtPubKeyMultiSigReceiving = X(ruby84.Derive(2)), ExtPubKeyMultiSigChange = X(ruby84.Derive(3)),
+					Contact = others.Select((o, i) => new ContactItem { ContactUserName = $"P{i}", ExtPubKeyMultiSigReceiving = X(o.Neuter().Derive(2)), ExtPubKeyMultiSigChange = X(o.Neuter().Derive(3)) }).ToList()
+				};
+				var dp = new DelegatedProcessor();
+				dp.FromSDT(g);
+				var addr = Cached(i => J(dp.CreateAddress(i, false, "RegTest")).GetProperty("address").GetString()!);
+				var change = J(dp.CreateAddress(0, true, "RegTest")).GetProperty("address").GetString()!;
+				Measure("Delegated SegWit (35)", "owner alone", $"{k} of {n}", 1, start, Psram ? 8000 : 400, coins =>
+				{
+					var (list, prevTxs) = Funded(addr, coins);
+					return Result(J(dp.OwnerSpendWithRubyTx(JsonSerializer.Serialize(list), dest, Amount(coins), change, "0.0001", false,
+						_device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), "RegTest", prevTxs)));
+				});
+			}
+
+			if (Want("segwit") || Want("segdel"))
+			{
+				// TESTRUBY_SIZES_SEGDEL=n:k[;n:k...]: only these shapes (start 8)
+				var segdelShapes = (Environment.GetEnvironmentVariable("TESTRUBY_SIZES_SEGDEL") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries)
+					.Select(s => s.Split(':')).Select(p => (int.Parse(p[0], CultureInfo.InvariantCulture), int.Parse(p[1], CultureInfo.InvariantCulture), 8)).ToArray();
+				foreach (var (n, k, s1) in segdelShapes.Length > 0 ? segdelShapes : new[] { (3, 2, 16), (5, 3, 8), (8, 4, 8), (16, 2, 4), (16, 8, 4), (16, 16, 2) })
+				{
+					SegDel(n, k, 1, false, true, s1);
+					SegDel(n, k, 2, false, true, Math.Max(1, s1 / 2));
+				}
+				SegDel(3, 2, 1, true, true, 16);
+				SegDel(3, 2, 2, true, true, 8);
+				SegDel(16, 8, 2, true, true, 2);
+				SegDel(3, 2, 1, false, false, 16);
+			}
+			if (Want("segwit") || Want("segms"))
+			{
+				foreach (var (n, k, s1) in new[] { (3, 2, 16), (5, 3, 8), (8, 4, 8), (15, 8, 4), (16, 2, 4), (16, 8, 4), (16, 16, 2) })
+				{
+					SegMs(n, k, 1, false, s1);
+					SegMs(n, k, 2, false, Math.Max(1, s1 / 2));
+				}
+				SegMs(3, 2, 2, true, 8);
+				SegMs(15, 8, 2, true, 2);
+			}
+			if (Want("segwit") || Want("segowner"))
+			{
+				SegOwner(3, 2, 32);
+				SegOwner(16, 8, 32);
+			}
+		}
+
 		// ---------------------------------------------------------------- the personal wallet (BIP86), send all
 		if (Want("wallet"))
 		{
