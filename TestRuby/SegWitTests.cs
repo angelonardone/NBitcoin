@@ -36,6 +36,9 @@ internal static class SegWitTests
 		var master = new Mnemonic(mnemonic).DeriveExtKey();
 		var fingerprint = master.GetPublicKey().GetHDFingerPrint();
 		var dest = rpc.GetNewAddress().ToString();
+		// with a firmware built --log-cbor: what Ruby showed (change recognised, the segwit fee warning)
+		var uart = new GroupTests.FirmwareLog(ruby);
+		const string Unverified = "Unverified inputs";
 
 		string Broadcast(JsonElement r, string what)
 		{
@@ -144,8 +147,11 @@ internal static class SegWitTests
 			check("plan BIP84 (2 coins + change)", plan.GetProperty("success").GetBoolean(), Ok(plan));
 			if (plan.GetProperty("success").GetBoolean())
 			{
+				uart.Mark();
 				var signed = J(ws.SignWithRuby(device, plan.GetProperty("plan").GetString()!, "BIP84"));
 				check("SignWithRuby BIP84", signed.GetProperty("success").GetBoolean(), Ok(signed));
+				uart.Check(check, "BIP84: the change recognised (not shown)", "singlesig change path/script validated", true);
+				uart.Check(check, "BIP84 with the previous transactions: no fee warning", Unverified, false);
 				if (signed.GetProperty("success").GetBoolean())
 					Broadcast(signed, "BIP84 payment accepted by the node and mined");
 				var wrong = J(ws.SignWithRuby(device, plan.GetProperty("plan").GetString()!, "BIP86"));
@@ -196,8 +202,11 @@ internal static class SegWitTests
 				var s1 = J(dp.SignSpend(built.GetProperty("bundle").GetString()!, m1.Derive(2).ToString(net), m1.Derive(3).ToString(net), -1, "RegTest"));
 				check("M1 signs the 2 levels", s1.GetProperty("success").GetBoolean(), Ok(s1));
 				var before = ruby.GetRegisteredGroups().Keys.Count(k => k.StartsWith("dw"));
+				uart.Mark();
 				var s2 = J(dp.SignSpendWithRubyTx(s1.GetProperty("bundle").GetString()!, device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), 50, "RegTest", prevTxs));
 				check("Ruby member signs last, +50 % (with the previous transactions)", s2.GetProperty("success").GetBoolean() && s2.GetProperty("complete").GetBoolean(), Ok(s2));
+				uart.Check(check, "35 member: the group's change recognised", "group change address validated", true);
+				uart.Check(check, "35 member with the previous transactions: no fee warning", Unverified, false);
 				check("the group is registered on Ruby (segwit-delegated)", ruby.GetRegisteredGroups().Keys.Count(k => k.StartsWith("dw")) == before + 1, "");
 				if (s2.GetProperty("success").GetBoolean())
 					Broadcast(s2, "35 members (M1 + Ruby) accepted by the node and mined");
@@ -209,8 +218,10 @@ internal static class SegWitTests
 				var (utxos, prevTxs) = Fund();
 				var change = J(dp.CreateAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
 				var built = J(dp.BuildSpend(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", "50", false, "RegTest"));
+				uart.Mark();
 				var s1 = J(dp.SignSpendWithRubyTx(built.GetProperty("bundle").GetString()!, device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), -1, "RegTest", prevTxs));
 				check("Ruby member starts: signs the 2 levels", s1.GetProperty("success").GetBoolean() && s1.GetProperty("signatures").GetInt32() == 1, Ok(s1));
+				uart.Check(check, "35 member first: the 2 fee levels on one screen", "fee option 1", true);
 				var s2 = J(dp.SignSpend(s1.GetProperty("bundle").GetString()!, m2.Derive(2).ToString(net), m2.Derive(3).ToString(net), 50, "RegTest"));
 				check("M2 signs last", s2.GetProperty("success").GetBoolean() && s2.GetProperty("complete").GetBoolean(), Ok(s2));
 				if (s2.GetProperty("success").GetBoolean())
@@ -218,8 +229,10 @@ internal static class SegWitTests
 				// without the previous transactions (an older KB): still signed (Ruby warns on its screen)
 				var (utxos2, _) = Fund();
 				var built2 = J(dp.BuildSpend(JsonSerializer.Serialize(utxos2), dest, "0.5", change, "0.0001", "", false, "RegTest"));
+				uart.Mark();
 				var s3 = J(dp.SignSpendWithRuby(built2.GetProperty("bundle").GetString()!, device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), -1, "RegTest"));
 				check("Ruby member signs without the previous transactions (fee warning on Ruby)", s3.GetProperty("success").GetBoolean(), Ok(s3));
+				uart.Check(check, "without the previous transactions: 'Fee may be higher than shown' asked", Unverified, true);
 			}
 
 			// 4c. the owner is the Ruby (BIP84 chains) and spends alone
@@ -227,8 +240,10 @@ internal static class SegWitTests
 				dp.FromSDT(Group("SegDel-own", ruby84, Member("M1", m1.Neuter()), Member("M2", m2.Neuter())));
 				var (utxos, prevTxs) = Fund();
 				var change = J(dp.CreateAddress(2, true, "RegTest")).GetProperty("address").GetString()!;
+				uart.Mark();
 				var r = J(dp.OwnerSpendWithRubyTx(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", false, device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), "RegTest", prevTxs));
 				check("Ruby owner spends alone (35)", r.GetProperty("success").GetBoolean(), Ok(r));
+				uart.Check(check, "35 owner: the group's change recognised", "group change address validated", true);
 				if (r.GetProperty("success").GetBoolean())
 					Broadcast(r, "35 owner (Ruby) accepted by the node and mined");
 				var notOwner = J(dp.OwnerSpendWithRubyTx(JsonSerializer.Serialize(utxos), dest, "0.7", change, "0.0001", false, device, X(m1.Derive(2).Neuter()), X(m1.Derive(3).Neuter()), "RegTest", prevTxs));
@@ -315,8 +330,10 @@ internal static class SegWitTests
 					inputs.Add(Input(owner, members, secret, seq, Pay(a.GetProperty("address").GetString()!, 0.2m)));
 				}
 				rpc.Generate(1);
+				uart.Mark();
 				var r = J(tv.BuildSpendWithRuby(device, JsonSerializer.Serialize(inputs), dest, "0.0001", false, "RegTest"));
 				check("TEV 25: Ruby bounty member collects 2 coins", r.GetProperty("success").GetBoolean(), Ok(r));
+				uart.Check(check, "TEV 25 with the previous transactions: no fee warning", Unverified, false);
 				if (r.GetProperty("success").GetBoolean())
 				{
 					Broadcast(r, "TEV 25 member (Ruby) accepted by the node and mined");
