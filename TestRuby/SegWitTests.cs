@@ -274,15 +274,27 @@ internal static class SegWitTests
 				var changeOnRuby = ruby.GetGroupAddress(net, name, true, 0);
 				var changeHere = J(dp.CreateAddress(0, true, "RegTest")).GetProperty("address").GetString();
 				check("Ruby calculates the group change 0 as the library", changeOnRuby == changeHere, $"{changeOnRuby} / {changeHere}");
-				// 16 members, k = 9 (no combinations limit for P2WSH)
-				var many = Enumerable.Range(0, 15).Select(i => Member("M" + i, new ExtKey().Derive(new KeyPath("84'/1'/0'")).Neuter())).Append(Member("Ruby", ruby84)).ToArray();
-				var big = Group("SegDel-16", o.Neuter(), many);
+				// 14 members, k = 9: the largest group Ruby can sign (witness script 41 + 34 x 14 = 517 bytes <= 520)
+				var many = Enumerable.Range(0, 13).Select(i => Member("M" + i, new ExtKey().Derive(new KeyPath("84'/1'/0'")).Neuter())).Append(Member("Ruby", ruby84)).ToArray();
+				var big = Group("SegDel-14", o.Neuter(), many);
 				big.MinimumShares = 9;
 				dp.FromSDT(big);
 				var r3 = J(dp.RegisterGroupWithRuby(device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), "RegTest"));
 				var bigName = LegacyMultiSig.SegWitRubyGroupRecord(big, net).name;
-				check("16 members, k 9 registered", r3.GetProperty("success").GetBoolean()
+				check("14 members, k 9 registered", r3.GetProperty("success").GetBoolean()
 					&& ruby.GetGroupAddress(net, bigName, false, 1) == J(dp.CreateAddress(1, false, "RegTest")).GetProperty("address").GetString(), Ok(r3));
+				// ruby-1.0.6 (R2): 15 and 16 members are refused at registration (scripts of 551 / 585 bytes: Ruby could not sign them)
+				foreach (var members in new[] { 15, 16 })
+				{
+					var tooMany = Enumerable.Range(0, members - 1).Select(i => Member("M" + i, new ExtKey().Derive(new KeyPath("84'/1'/0'")).Neuter())).Append(Member("Ruby", ruby84)).ToArray();
+					var huge = Group($"SegDel-{members}", o.Neuter(), tooMany);
+					huge.MinimumShares = 9;
+					dp.FromSDT(huge);
+					var r4 = J(dp.RegisterGroupWithRuby(device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), "RegTest"));
+					var err = r4.TryGetProperty("error", out var e) ? e.GetString() ?? "" : "";
+					check($"{members} members refused at registration (at most 14)", !r4.GetProperty("success").GetBoolean() && err.Contains("at most 14"), Ok(r4));
+				}
+				check("Ruby still answers after the refusals", ruby.GetVersionInfo().ContainsKey("JADE_VERSION"), "");
 			}
 		}
 

@@ -776,7 +776,7 @@ internal static class SizeTests
 		// 2'). Since 1.0.5 every coin travels with the transaction that created it (non_witness_utxo). Each coin here
 		// comes from its own funding transaction as a personal wallet pays a group: 1 P2WPKH input (with its witness),
 		// the coin and a change output (TESTRUBY_SIZES_PREVINS: inputs of that funding transaction, default 1).
-		if (Want("segwit") || Want("segdel") || Want("segms") || Want("segowner"))
+		if (Want("segwit") || Want("segdel") || Want("segms") || Want("segowner") || Want("wallet84") || Want("tev"))
 		{
 			var prevIns = int.Parse(Environment.GetEnvironmentVariable("TESTRUBY_SIZES_PREVINS") ?? "1", CultureInfo.InvariantCulture);
 			var ruby84 = ExtPubKey.Parse(Client().GetXpub(Net, KeyPath.Parse("m/84'/1'/0'")), Net);
@@ -934,19 +934,21 @@ internal static class SizeTests
 				// TESTRUBY_SIZES_SEGDEL=n:k[;n:k...]: only these shapes (start 8)
 				var segdelShapes = (Environment.GetEnvironmentVariable("TESTRUBY_SIZES_SEGDEL") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries)
 					.Select(s => s.Split(':')).Select(p => (int.Parse(p[0], CultureInfo.InvariantCulture), int.Parse(p[1], CultureInfo.InvariantCulture), 8)).ToArray();
-				foreach (var (n, k, s1) in segdelShapes.Length > 0 ? segdelShapes : new[] { (3, 2, 16), (5, 3, 8), (8, 4, 8), (16, 2, 4), (16, 8, 4), (16, 16, 2) })
+				// ruby-1.0.6: at most 14 members (a larger group is refused at registration: its script is over 520 bytes)
+				foreach (var (n, k, s1) in segdelShapes.Length > 0 ? segdelShapes : new[] { (3, 2, 16), (5, 3, 8), (8, 4, 8), (14, 2, 4), (14, 7, 4), (14, 14, 2) })
 				{
 					SegDel(n, k, 1, false, true, s1);
 					SegDel(n, k, 2, false, true, Math.Max(1, s1 / 2));
 				}
 				SegDel(3, 2, 1, true, true, 16);
 				SegDel(3, 2, 2, true, true, 8);
-				SegDel(16, 8, 2, true, true, 2);
+				SegDel(14, 7, 2, true, true, 2);
 				SegDel(3, 2, 1, false, false, 16);
 			}
 			if (Want("segwit") || Want("segms"))
 			{
-				foreach (var (n, k, s1) in new[] { (3, 2, 16), (5, 3, 8), (8, 4, 8), (15, 8, 4), (16, 2, 4), (16, 8, 4), (16, 16, 2) })
+				// at most 15 signers (register_multisig: MAX_ALLOWED_SIGNERS 15)
+				foreach (var (n, k, s1) in new[] { (3, 2, 16), (5, 3, 8), (8, 4, 8), (15, 2, 4), (15, 8, 4), (15, 15, 2) })
 				{
 					SegMs(n, k, 1, false, s1);
 					SegMs(n, k, 2, false, Math.Max(1, s1 / 2));
@@ -957,7 +959,77 @@ internal static class SizeTests
 			if (Want("segwit") || Want("segowner"))
 			{
 				SegOwner(3, 2, 32);
-				SegOwner(16, 8, 32);
+				SegOwner(14, 7, 32);
+			}
+
+			// ruby-1.0.6: the personal BIP84 wallet (P2WPKH, m/84'), send all; every coin with its previous transaction
+			if (Want("segwit") || Want("wallet84"))
+			{
+				Clean();
+				var ws = new WalletSpend();
+				Measure("Personal wallet (BIP84)", "the wallet", "send all", 1, Psram ? 256 : 32, Psram ? 8000 : 600, coins =>
+				{
+					var inputs = Enumerable.Range(0, coins).Select(i =>
+					{
+						var tx = Net.CreateTransaction();
+						for (int j = 0; j < prevIns; j++)
+						{
+							var txin = tx.Inputs.Add(new OutPoint(uint256.Parse(FakeTxId()), 1));
+							txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
+						}
+						tx.Outputs.Add(Money.Coins(0.01m), ruby84.Derive(0).Derive((uint)i).PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+						tx.Outputs.Add(Money.Coins(0.0123m), new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+						return new { TxHex = tx.ToHex(), Vout = 0, Chain = 0, Index = i };
+					}).ToList();
+					var plan = J(ws.PlanPayment(JsonSerializer.Serialize(new
+					{
+						Network = "RegTest", Inputs = inputs, Recipients = new[] { new { Address = dest, AmountBtc = 0m } },
+						SendAll = true, FeeBtc = Psram ? 0.001m : 0.0001m
+					})));
+					if (!plan.GetProperty("success").GetBoolean())
+						return (false, "plan: " + plan.GetProperty("error").GetString());
+					return Result(J(ws.SignWithRuby(_device, plan.GetProperty("plan").GetString()!, "BIP84")));
+				});
+			}
+
+			// ruby-1.0.6: the Time Encrypted Vault 25 (P2WSH), the owner (2 members) or a bounty member (2 or 12 members:
+			// 12 is the most, script 87 + 34 x 12 = 495 bytes); one address (date) per coin, as the vault pays each date
+			if (Want("segwit") || Want("tev"))
+			{
+				var tv = new TimeVaultProcessor();
+				void Tev(bool asOwner, int members, int start)
+				{
+					Clean();
+					Measure("Time Encrypted Vault SegWit (25)", asOwner ? "owner" : "bounty member", $"{members} members", 1, start, Psram ? 8000 : 400, coins =>
+					{
+						var inputs = new List<object>();
+						for (int i = 0; i < coins; i++)
+						{
+							var rubyKey = ruby84.Derive(4).Derive((uint)i).PubKey.ToHex();
+							var owner = asOwner ? rubyKey : new Key().PubKey.ToHex();
+							var list = Enumerable.Range(0, members).Select(m => !asOwner && m == members - 1 ? rubyKey : new Key().PubKey.ToHex()).ToList();
+							var secret = RandomUtils.GetBytes(32);
+							var unix = 1700000000L + i;
+							var a = J(tv.CreateAddress(owner, JsonSerializer.Serialize(list), unix, Convert.ToBase64String(secret), "RegTest"));
+							if (!a.GetProperty("success").GetBoolean())
+								return (false, "address: " + a.GetProperty("error").GetString());
+							var tx = Net.CreateTransaction();
+							for (int j = 0; j < prevIns; j++)
+							{
+								var txin = tx.Inputs.Add(new OutPoint(uint256.Parse(FakeTxId()), 1));
+								txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
+							}
+							tx.Outputs.Add(Money.Coins(0.01m), BitcoinAddress.Create(a.GetProperty("address").GetString()!, Net));
+							tx.Outputs.Add(Money.Coins(0.0123m), new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+							inputs.Add(new { TxHex = tx.ToHex(), Vout = 0, OwnerPubKey = owner, MemberPubKeys = list, UnixTime = unix,
+								Secret = Convert.ToBase64String(secret), Sequence = i });
+						}
+						return Result(J(tv.BuildSpendWithRuby(_device, JsonSerializer.Serialize(inputs), dest, Psram ? "0.001" : "0.0001", asOwner, "RegTest")));
+					});
+				}
+				Tev(true, 2, Psram ? 128 : 16);
+				Tev(false, 2, Psram ? 128 : 16);
+				Tev(false, 12, Psram ? 64 : 8);
 			}
 		}
 
