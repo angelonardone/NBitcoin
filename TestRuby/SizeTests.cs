@@ -32,6 +32,8 @@ internal static class SizeTests
 	private const int MaxTxInputs = 256;
 	// false while measuring the signing rooms (several large messages): those always go to Ruby
 	private static bool _dryAllowed = true;
+	// bigprev: the swept number is not a coin count (outputs or inputs of ONE previous transaction): no 256-input cap
+	private static bool _sweepNotCoins;
 	internal sealed class DryRunException : Exception
 	{
 		public DryRunException(int bytes) : base($"dry run: message of {bytes} bytes not sent") { }
@@ -357,7 +359,7 @@ internal static class SizeTests
 			Console.WriteLine($"   {n,4} coins: message {res.bytes,7} bytes{(res.error.Length > 0 ? "  error: " + res.error : res.bytes > Limit ? "  (over the limit)" : "")}");
 			return sizes[n] = res;
 		}
-		bool Fits(int n) { if (n > MaxTxInputs) return false; var sz = Size(n); return sz.error.Length == 0 && sz.bytes <= Limit; }
+		bool Fits(int n) { if (n > MaxTxInputs && !_sweepNotCoins) return false; var sz = Size(n); return sz.error.Length == 0 && sz.bytes <= Limit; }
 		int lastOk = 0, firstFail = int.MaxValue;
 		var m = Math.Max(1, Math.Min(start, cap));
 		while (true)
@@ -776,9 +778,18 @@ internal static class SizeTests
 		// 2'). Since 1.0.5 every coin travels with the transaction that created it (non_witness_utxo). Each coin here
 		// comes from its own funding transaction as a personal wallet pays a group: 1 P2WPKH input (with its witness),
 		// the coin and a change output (TESTRUBY_SIZES_PREVINS: inputs of that funding transaction, default 1).
-		if (Want("segwit") || Want("segdel") || Want("segms") || Want("segowner") || Want("wallet84") || Want("tev"))
+		if (Want("segwit") || Want("segdel") || Want("segms") || Want("segowner") || Want("wallet84") || Want("tev") || Want("bigprev"))
 		{
 			var prevIns = int.Parse(Environment.GetEnvironmentVariable("TESTRUBY_SIZES_PREVINS") ?? "1", CultureInfo.InvariantCulture);
+			// TESTRUBY_SIZES_PREVOUTS: outputs of each funding transaction (default 2: the coin and a change); more = a
+			// coin paid by a batch payout (an exchange withdrawal paying many people in one transaction)
+			var prevOuts = int.Parse(Environment.GetEnvironmentVariable("TESTRUBY_SIZES_PREVOUTS") ?? "2", CultureInfo.InvariantCulture);
+			// the other outputs of a funding transaction: a change (0.0123) and then P2WPKH outputs of other people
+			void OtherOutputs(Transaction tx)
+			{
+				for (int o = 1; o < prevOuts; o++)
+					tx.Outputs.Add(Money.Coins(o == 1 ? 0.0123m : 0.0001m), new Script(OpcodeType.OP_0, Op.GetPushOp(RandomUtils.GetBytes(20))));
+			}
 			var ruby84 = ExtPubKey.Parse(Client().GetXpub(Net, KeyPath.Parse("m/84'/1'/0'")), Net);
 			(List<object> coins, string prevTxs) Funded(Func<int, string> address, int n)
 			{
@@ -793,7 +804,7 @@ internal static class SizeTests
 						txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
 					}
 					tx.Outputs.Add(Money.Coins(0.01m), BitcoinAddress.Create(address(i), Net));
-					tx.Outputs.Add(Money.Coins(0.0123m), new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+					OtherOutputs(tx);
 					coins.Add(new { TxId = tx.GetHash().ToString(), Vout = 0, AmountBtc = "0.01", Sequence = i, IsChange = false, Address = address(i) });
 					hexes.Add(tx.ToHex());
 				}
@@ -978,7 +989,7 @@ internal static class SizeTests
 							txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
 						}
 						tx.Outputs.Add(Money.Coins(0.01m), ruby84.Derive(0).Derive((uint)i).PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
-						tx.Outputs.Add(Money.Coins(0.0123m), new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+						OtherOutputs(tx);
 						return new { TxHex = tx.ToHex(), Vout = 0, Chain = 0, Index = i };
 					}).ToList();
 					var plan = J(ws.PlanPayment(JsonSerializer.Serialize(new
@@ -1020,7 +1031,7 @@ internal static class SizeTests
 								txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
 							}
 							tx.Outputs.Add(Money.Coins(0.01m), BitcoinAddress.Create(a.GetProperty("address").GetString()!, Net));
-							tx.Outputs.Add(Money.Coins(0.0123m), new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+							OtherOutputs(tx);
 							inputs.Add(new { TxHex = tx.ToHex(), Vout = 0, OwnerPubKey = owner, MemberPubKeys = list, UnixTime = unix,
 								Secret = Convert.ToBase64String(secret), Sequence = i });
 						}
@@ -1030,6 +1041,89 @@ internal static class SizeTests
 				Tev(true, 2, Psram ? 128 : 16);
 				Tev(false, 2, Psram ? 128 : 16);
 				Tev(false, 12, Psram ? 64 : 8);
+			}
+
+			// ruby-1.0.6 (2026-12-16): coins that come from a LARGE previous transaction. Every SegWit coin travels with the
+			// whole transaction that created it, so a coin paid by a batch payout (an exchange withdrawal paying hundreds of
+			// people at once) or created by a consolidation (many inputs) weighs as much as that whole transaction.
+			if (Want("bigprev"))
+			{
+				var wsb = new WalletSpend();
+				(bool, string) Wallet84(int coins)
+				{
+					var inputs = Enumerable.Range(0, coins).Select(i =>
+					{
+						var tx = Net.CreateTransaction();
+						for (int j = 0; j < prevIns; j++)
+						{
+							var txin = tx.Inputs.Add(new OutPoint(uint256.Parse(FakeTxId()), 1));
+							txin.WitScript = new WitScript(new[] { RandomUtils.GetBytes(72), new Key().PubKey.ToBytes() });
+						}
+						tx.Outputs.Add(Money.Coins(0.01m), ruby84.Derive(0).Derive((uint)i).PubKey.GetAddress(ScriptPubKeyType.Segwit, Net));
+						OtherOutputs(tx);
+						return new { TxHex = tx.ToHex(), Vout = 0, Chain = 0, Index = i };
+					}).ToList();
+					var plan = J(wsb.PlanPayment(JsonSerializer.Serialize(new
+					{
+						Network = "RegTest", Inputs = inputs, Recipients = new[] { new { Address = dest, AmountBtc = 0m } },
+						SendAll = true, FeeBtc = Psram ? 0.001m : 0.0001m
+					})));
+					if (!plan.GetProperty("success").GetBoolean())
+						return (false, "plan: " + plan.GetProperty("error").GetString());
+					return Result(J(wsb.SignWithRuby(_device, plan.GetProperty("plan").GetString()!, "BIP84")));
+				}
+				// Delegated 35, Ruby a member (first signer), 2 of 3, 1 fee level, each coin from its own funding transaction
+				var bOthers = Enumerable.Range(0, 4).Select(_ => new ExtKey().Derive(KeyPath.Parse("m/84'/1'/0'"))).ToList();
+				var bg = new GroupSDT
+				{
+					GroupId = Guid.NewGuid(), GroupType = 35, GroupName = "BigPrev 2of3", AmIGroupOwner = true, IsActive = true, MinimumShares = 2,
+					ExtPubKeyMultiSigReceiving = X(bOthers[3].Neuter().Derive(2)), ExtPubKeyMultiSigChange = X(bOthers[3].Neuter().Derive(3)),
+					Contact = new List<ContactItem>
+					{
+						new ContactItem { ContactUserName = "Ruby", ExtPubKeyMultiSigReceiving = X(ruby84.Derive(2)), ExtPubKeyMultiSigChange = X(ruby84.Derive(3)) },
+						new ContactItem { ContactUserName = "P1", ExtPubKeyMultiSigReceiving = X(bOthers[1].Neuter().Derive(2)), ExtPubKeyMultiSigChange = X(bOthers[1].Neuter().Derive(3)) },
+						new ContactItem { ContactUserName = "P2", ExtPubKeyMultiSigReceiving = X(bOthers[2].Neuter().Derive(2)), ExtPubKeyMultiSigChange = X(bOthers[2].Neuter().Derive(3)) },
+					}
+				};
+				var bdp = new DelegatedProcessor();
+				bdp.FromSDT(bg);
+				var baddr = Cached(i => J(bdp.CreateAddress(i, false, "RegTest")).GetProperty("address").GetString()!);
+				var bchange = J(bdp.CreateAddress(0, true, "RegTest")).GetProperty("address").GetString()!;
+				(bool, string) BigMember(int coins)
+				{
+					var (list, prevTxs) = Funded(baddr, coins);
+					var built = J(bdp.BuildSpend(JsonSerializer.Serialize(list), dest, Amount(coins), bchange, Psram ? "0.001" : "0.0001", "", false, "RegTest"));
+					if (!built.GetProperty("success").GetBoolean())
+						return (false, "build: " + built.GetProperty("error").GetString());
+					return Result(J(bdp.SignSpendWithRubyTx(built.GetProperty("bundle").GetString()!, _device, X(ruby84.Derive(2)), X(ruby84.Derive(3)), -1, "RegTest", prevTxs)));
+				}
+
+				// 1. ONE coin: the largest previous transaction Ruby takes, by its outputs (a payout) and by its inputs
+				// (a consolidation, P2WPKH inputs with their witness). The swept number is outputs / inputs, not coins.
+				_sweepNotCoins = true;
+				Clean();
+				Measure("BIGPREV Personal wallet (BIP84), ONE coin", "the wallet", "previous tx: N OUTPUTS (swept: N)", 1, Psram ? 2048 : 128, Psram ? 16000 : 4000,
+					n => { prevOuts = n; prevIns = 1; return Wallet84(1); });
+				Clean();
+				Measure("BIGPREV Personal wallet (BIP84), ONE coin", "the wallet", "previous tx: N INPUTS (swept: N)", 1, Psram ? 512 : 32, Psram ? 6000 : 2000,
+					n => { prevOuts = 2; prevIns = n; return Wallet84(1); });
+				Clean();
+				Measure("BIGPREV Delegated SegWit (35), ONE coin", "member, first signer", "2 of 3, previous tx: N OUTPUTS (swept: N)", 1, Psram ? 2048 : 128, Psram ? 16000 : 4000,
+					n => { prevOuts = n; prevIns = 1; return BigMember(1); });
+				_sweepNotCoins = false;
+
+				// 2. coins per payment when every coin comes from a payout of 20 / 100 / 250 / 500 outputs
+				foreach (var outs in new[] { 20, 100, 250, 500 })
+				{
+					Clean();
+					Measure("BIGPREV Personal wallet (BIP84)", "the wallet", $"each coin from a payout of {outs} outputs", 1, Psram ? 32 : 2, Psram ? 256 : 200,
+						n => { prevOuts = outs; prevIns = 1; return Wallet84(n); });
+					Clean();
+					Measure("BIGPREV Delegated SegWit (35)", "member, first signer", $"2 of 3, each coin from a payout of {outs} outputs", 1, Psram ? 32 : 2, Psram ? 256 : 200,
+						n => { prevOuts = outs; prevIns = 1; return BigMember(n); });
+				}
+				prevOuts = 2;
+				prevIns = 1;
 			}
 		}
 
